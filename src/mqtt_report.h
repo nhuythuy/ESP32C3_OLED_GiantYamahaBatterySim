@@ -72,7 +72,7 @@ inline void mqttReportUpdate() {
              "{\"temperature\":null,\"humidity\":null}");
   }
 
-  bool ok = mqttClient.publish(MQTT_TOPIC, payload);
+  bool ok = mqttClient.publish(MQTT_TOPIC, payload, true);
   if (ok) mqttStatsRecordPublish();  // feeds the MQTT stats page
   Serial.print(F("MQTT publish "));
   Serial.print(ok ? F("OK: ") : F("FAILED: "));
