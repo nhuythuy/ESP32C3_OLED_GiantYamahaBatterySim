@@ -25,6 +25,7 @@ U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE,
 
 // Initialize the display. Call once from setup().
 inline void displayBegin() {
+  u8g2.setBusClock(400000);  // 400 kHz I2C -> fast refresh for smooth scrolling
   u8g2.begin();
 }
 
@@ -45,6 +46,38 @@ inline void drawTitle(const char *s) {
   int x = (72 - w) / 2;
   if (x < 0) x = 0;
   u8g2.drawStr(x, 11, s);
+}
+
+// Draw text centered at baseline y, shrinking the font as needed to fit the
+// 72px width (tries 6x10, then 5x7, then the tiny 4x6). Handy for values of
+// unknown length such as an SSID or IP address.
+inline void drawFit(const char *s, int y) {
+  const uint8_t *fonts[] = {u8g2_font_6x10_tf, u8g2_font_5x7_tf, u8g2_font_4x6_tf};
+  for (int i = 0; i < 3; i++) {
+    u8g2.setFont(fonts[i]);
+    if (u8g2.getStrWidth(s) <= 72 || i == 2) break;
+  }
+  drawCentered(s, y);
+}
+
+// Draw text at baseline y. If it fits within 72px, center it; otherwise scroll
+// it right-to-left in a continuous loop (a marquee) so the whole string becomes
+// visible over time. Uses the current font; the position is derived from
+// millis() (with the multiply kept small to avoid overflow) so the scroll speed
+// is the same regardless of frame rate.
+inline void drawMarquee(const char *s, int y) {
+  int w = u8g2.getStrWidth(s);
+  if (w <= 72) { drawCentered(s, y); return; }
+
+  const int gap = 14;                 // blank gap before the string repeats
+  const unsigned long pxPerSec = 24;  // scroll speed
+  int period = w + gap;
+  unsigned long cycleMs = (unsigned long)period * 1000UL / pxPerSec;
+  unsigned long t = millis() % cycleMs;
+  int offset = (int)(t * pxPerSec / 1000UL);   // 0 .. period-1
+
+  u8g2.drawStr(-offset, y, s);           // first copy scrolling off to the left
+  u8g2.drawStr(period - offset, y, s);   // second copy entering from the right
 }
 
 // Render one page as a complete frame (clear -> draw -> flush to the panel).

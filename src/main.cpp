@@ -10,6 +10,7 @@
 #include "mqtt_report.h"
 #include "exchange_page.h"
 #include "weather_page.h"
+#include "about_page.h"
 
 // BOOT button ("BO0"/IO9) on the ESP32-C3. Active low: pressed pulls the line
 // to GND, so we enable the internal pull-up and treat LOW as "pressed".
@@ -18,7 +19,7 @@
 // Page-switching timing.
 static const unsigned long AUTO_SWITCH_MS = 3000;     // auto-advance interval
 static const unsigned long MANUAL_TIMEOUT_MS = 10000; // idle -> back to auto
-static const unsigned long RENDER_INTERVAL_MS = 250;  // screen refresh cadence
+static const unsigned long RENDER_INTERVAL_MS = 60;   // refresh (smooth marquee/anim)
 static const unsigned long DEBOUNCE_MS = 40;          // button debounce window
 
 // The ordered list of pages. To add a sensor page: create a module exposing a
@@ -31,6 +32,7 @@ static const PageRenderFn PAGES[] = {
   renderMqttPage,
   renderExchangePage,
   renderWeatherPage,
+  renderAboutPage,
 };
 static const size_t PAGE_COUNT = sizeof(PAGES) / sizeof(PAGES[0]);
 
