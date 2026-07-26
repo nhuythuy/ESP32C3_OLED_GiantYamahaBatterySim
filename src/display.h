@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <U8g2lib.h>
+#include <Preferences.h>  // NVS-backed key/value store (ESP32 core) for the flip state
 
 // Display module for the 0.42" 72x40 SSD1306 OLED on hardware I2C.
 //
@@ -23,10 +24,21 @@ typedef void (*PageRenderFn)();
 U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE,
                                     /* clock=*/ SCL_PIN, /* data=*/ SDA_PIN);
 
+// Persistent 180-degree flip state. The orientation is stored in NVS flash
+// (namespace "display", key "flip") so it survives a power cycle; NVS does its
+// own wear-leveling and toggles are rare, so writing on each change is fine.
+static Preferences displayPrefs;
+static bool displayFlipped = false;
+
 // Initialize the display. Call once from setup().
 inline void displayBegin() {
   u8g2.setBusClock(400000);  // 400 kHz I2C -> fast refresh for smooth scrolling
   u8g2.begin();
+
+  // Restore the last-saved orientation (defaults to un-flipped on a fresh chip).
+  displayPrefs.begin("display", /* readOnly=*/ false);
+  displayFlipped = displayPrefs.getBool("flip", false);
+  u8g2.setFlipMode(displayFlipped ? 1 : 0);
 }
 
 // Draw a string horizontally centered on the 72px-wide panel at baseline y.
@@ -83,12 +95,12 @@ inline void drawMarquee(const char *s, int y) {
 // Toggle the panel 180 degrees ("upside down"). Uses the SSD1306's built-in
 // segment-remap / COM-scan-direction flip (setFlipMode), so it costs nothing
 // per frame -- every subsequent render simply comes out rotated. State is kept
-// here so main.cpp never touches u8g2 directly. Starts un-flipped to match the
-// controller's power-on default set by begin().
+// here so main.cpp never touches u8g2 directly, and is persisted to NVS so the
+// orientation is restored after a power cycle (see displayBegin()).
 inline void displayToggleFlip() {
-  static bool flipped = false;
-  flipped = !flipped;
-  u8g2.setFlipMode(flipped ? 1 : 0);
+  displayFlipped = !displayFlipped;
+  u8g2.setFlipMode(displayFlipped ? 1 : 0);
+  displayPrefs.putBool("flip", displayFlipped);  // remember for next power-up
 }
 
 // Render one page as a complete frame (clear -> draw -> flush to the panel).
