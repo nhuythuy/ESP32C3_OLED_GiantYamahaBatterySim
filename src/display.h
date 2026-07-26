@@ -80,6 +80,17 @@ inline void drawMarquee(const char *s, int y) {
   u8g2.drawStr(period - offset, y, s);   // second copy entering from the right
 }
 
+// Toggle the panel 180 degrees ("upside down"). Uses the SSD1306's built-in
+// segment-remap / COM-scan-direction flip (setFlipMode), so it costs nothing
+// per frame -- every subsequent render simply comes out rotated. State is kept
+// here so main.cpp never touches u8g2 directly. Starts un-flipped to match the
+// controller's power-on default set by begin().
+inline void displayToggleFlip() {
+  static bool flipped = false;
+  flipped = !flipped;
+  u8g2.setFlipMode(flipped ? 1 : 0);
+}
+
 // Render one page as a complete frame (clear -> draw -> flush to the panel).
 inline void displayRenderPage(PageRenderFn render) {
   u8g2.clearBuffer();

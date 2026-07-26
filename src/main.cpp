@@ -21,6 +21,7 @@ static const unsigned long AUTO_SWITCH_MS = 3000;     // auto-advance interval
 static const unsigned long MANUAL_TIMEOUT_MS = 10000; // idle -> back to auto
 static const unsigned long RENDER_INTERVAL_MS = 60;   // refresh (smooth marquee/anim)
 static const unsigned long DEBOUNCE_MS = 40;          // button debounce window
+static const unsigned long DOUBLE_CLICK_MS = 350;     // max gap for a double click
 
 // The ordered list of pages. To add a sensor page: create a module exposing a
 // render function (see dht_sensor.h) and append it here -- auto-switching, the
@@ -46,6 +47,11 @@ static bool autoMode = true;
 static unsigned long lastButtonMs = 0;
 static unsigned long lastAutoSwitchMs = 0;
 static unsigned long lastRenderMs = 0;
+
+// Single/double-click classifier state. A press is held for up to
+// DOUBLE_CLICK_MS to see whether a second press follows before it is acted on.
+static bool clickPending = false;
+static unsigned long firstClickMs = 0;
 
 static void nextPage() {
   currentPage = (currentPage + 1) % PAGE_COUNT;
@@ -101,12 +107,29 @@ void loop() {
   clockUpdate();       // kicks off NTP once WiFi is up
   mqttReportUpdate();  // publishes temp/humidity JSON every 10 s
 
-  // 1. Handle the BOOT button.
+  // 1. Handle the BOOT button, distinguishing single vs. double click.
+  //    Single click -> unchanged behavior (pause auto-switch, then advance pages).
+  //    Double click -> flip the display 180 degrees ("upside down").
+  //    A lone press is deferred by DOUBLE_CLICK_MS to watch for a second press;
+  //    that window is short enough to be imperceptible on a single click.
   if (buttonPressed()) {
-    if (autoMode) {
-      autoMode = false;  // first press: stop auto-switching, hold current page
+    if (clickPending && (now - firstClickMs) <= DOUBLE_CLICK_MS) {
+      clickPending = false;   // second press in time -> double click
+      displayToggleFlip();
+      lastButtonMs = now;
     } else {
-      nextPage();        // subsequent presses: advance one page
+      clickPending = true;    // first press -> wait for a possible second one
+      firstClickMs = now;
+    }
+  }
+
+  // Resolve a lone press as a single click once the double-click window passes.
+  if (clickPending && (now - firstClickMs) > DOUBLE_CLICK_MS) {
+    clickPending = false;
+    if (autoMode) {
+      autoMode = false;  // first click: stop auto-switching, hold current page
+    } else {
+      nextPage();        // subsequent clicks: advance one page
     }
     lastButtonMs = now;
   }
