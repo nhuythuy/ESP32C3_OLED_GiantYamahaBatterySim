@@ -8,8 +8,12 @@
 
 #include "display.h"
 
-// Weather page (Open-Meteo -- free, no API key). Shows today's sunrise & sunset
-// plus the next precipitation event today: "Rain HH:00" or "Snow HH:00". If no
+// Weather page (Open-Meteo -- free, no API key). Shows the *next* sunrise and
+// the *next* sunset, ordered so whichever comes first is on top:
+//   - before today's sunrise:       Rise (today)    then Set  (today)
+//   - after sunrise, before sunset:  Set  (today)    then Rise (tomorrow)
+//   - after today's sunset:          Rise (tomorrow) then Set  (tomorrow)
+// Plus the next precipitation event today: "Rain HH:00" or "Snow HH:00"; if no
 // rain/snow is left today, shows "Cloudy" or "Sunny" from the current cloud
 // cover. Like the FX page, the blocking HTTPS GET runs in a background task.
 
@@ -23,7 +27,7 @@ static const char *WEATHER_URL =
     "https://api.open-meteo.com/v1/forecast?latitude=" WEATHER_LAT
     "&longitude=" WEATHER_LON
     "&daily=sunrise,sunset&hourly=precipitation,snowfall,cloud_cover"
-    "&timezone=Europe%2FOslo&forecast_days=1";
+    "&timezone=Europe%2FOslo&forecast_days=2";  // 2 days: need tomorrow's sun times
 
 static const unsigned long WEATHER_FETCH_MS = 15UL * 60UL * 1000UL;  // 15 min
 static const unsigned long WEATHER_RETRY_MS = 5000;                  // after a failure
@@ -38,8 +42,10 @@ enum WeatherKind { WX_NONE = 0, WX_RAIN, WX_SNOW, WX_SUNNY, WX_CLOUDY };
 // this 32-bit core), and weatherValid is set last so the reader never sees a
 // half-updated set. Once valid, last-known values persist even if a refresh fails.
 static volatile bool weatherValid = false;
-static volatile int weatherSunriseMin = 0;  // minutes since local midnight
-static volatile int weatherSunsetMin = 0;
+static volatile int weatherSunriseTodayMin = 0;     // minutes since local midnight
+static volatile int weatherSunsetTodayMin = 0;
+static volatile int weatherSunriseTomorrowMin = 0;
+static volatile int weatherSunsetTomorrowMin = 0;
 static volatile int weatherKind = WX_NONE;
 static volatile int weatherHour = 0;  // hour of the next precip (WX_RAIN/WX_SNOW)
 
@@ -88,15 +94,20 @@ static bool weatherFetch() {
       Serial.print(F("WX: JSON error: "));
       Serial.println(err.c_str());
     } else {
-      const char *sr = doc["daily"]["sunrise"][0] | "";
-      const char *ss = doc["daily"]["sunset"][0] | "";
+      const char *sr0 = doc["daily"]["sunrise"][0] | "";
+      const char *ss0 = doc["daily"]["sunset"][0] | "";
+      const char *sr1 = doc["daily"]["sunrise"][1] | "";  // tomorrow (forecast_days=2)
+      const char *ss1 = doc["daily"]["sunset"][1] | "";
       JsonArray precip = doc["hourly"]["precipitation"];
       JsonArray snow = doc["hourly"]["snowfall"];
       JsonArray cloud = doc["hourly"]["cloud_cover"];
 
-      if (sr[0] && ss[0] && !precip.isNull()) {
-        weatherSunriseMin = isoTimeToMinutes(sr);
-        weatherSunsetMin = isoTimeToMinutes(ss);
+      if (sr0[0] && ss0[0] && !precip.isNull()) {
+        weatherSunriseTodayMin = isoTimeToMinutes(sr0);
+        weatherSunsetTodayMin = isoTimeToMinutes(ss0);
+        // Tomorrow's pair; fall back to today's if the API omitted day 2.
+        weatherSunriseTomorrowMin = sr1[0] ? isoTimeToMinutes(sr1) : weatherSunriseTodayMin;
+        weatherSunsetTomorrowMin = ss1[0] ? isoTimeToMinutes(ss1) : weatherSunsetTodayMin;
 
         // Next precipitation hour from the current hour through 23:00 today.
         // (hourly index i == hour i, since the API is queried in local time.)
@@ -113,8 +124,8 @@ static bool weatherFetch() {
         weatherHour = hh;
         weatherValid = true;  // publish last
         ok = true;
-        Serial.print(F("WX: rise=")); Serial.print(weatherSunriseMin);
-        Serial.print(F(" set=")); Serial.print(weatherSunsetMin);
+        Serial.print(F("WX: rise=")); Serial.print(weatherSunriseTodayMin);
+        Serial.print(F(" set=")); Serial.print(weatherSunsetTodayMin);
         Serial.print(F(" kind=")); Serial.print(kind);
         Serial.print(F(" nextHour=")); Serial.println(hh);
       }
@@ -170,12 +181,33 @@ inline void renderWeatherPage() {
   }
   drawTitle(line);
 
-  // Sunrise / sunset below.
+  // Show the next sunrise & next sunset, earliest on top. Decided live from the
+  // current time so the lines flip as we cross today's sunrise/sunset.
+  int nowMin = 0;
+  struct tm nowTm;
+  if (getLocalTime(&nowTm, 0)) nowMin = nowTm.tm_hour * 60 + nowTm.tm_min;
+
+  int riseMin, setMin;
+  bool riseFirst;
+  if (nowMin < weatherSunriseTodayMin) {          // pre-dawn: sunrise is next
+    riseMin = weatherSunriseTodayMin;
+    setMin = weatherSunsetTodayMin;
+    riseFirst = true;
+  } else if (nowMin < weatherSunsetTodayMin) {    // daytime: sunset is next
+    setMin = weatherSunsetTodayMin;
+    riseMin = weatherSunriseTomorrowMin;
+    riseFirst = false;
+  } else {                                        // after sunset: both are tomorrow
+    riseMin = weatherSunriseTomorrowMin;
+    setMin = weatherSunsetTomorrowMin;
+    riseFirst = true;
+  }
+
+  char rise[16], set[16];
+  snprintf(rise, sizeof(rise), "Rise %02d:%02d", riseMin / 60, riseMin % 60);
+  snprintf(set, sizeof(set), "Set  %02d:%02d", setMin / 60, setMin % 60);
+
   u8g2.setFont(u8g2_font_6x10_tf);
-  snprintf(line, sizeof(line), "Rise %02d:%02d",
-           weatherSunriseMin / 60, weatherSunriseMin % 60);
-  drawCentered(line, 24);
-  snprintf(line, sizeof(line), "Set  %02d:%02d",
-           weatherSunsetMin / 60, weatherSunsetMin % 60);
-  drawCentered(line, 38);
+  drawCentered(riseFirst ? rise : set, 24);
+  drawCentered(riseFirst ? set : rise, 38);
 }
