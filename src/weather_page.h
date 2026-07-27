@@ -5,27 +5,32 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <time.h>
+#include <math.h>
 
 #include "display.h"
 
-// Weather page (Open-Meteo -- free, no API key). Shows the *next* sunrise and
-// the *next* sunset, ordered so whichever comes first is on top:
-//   - before today's sunrise:       Rise (today)    then Set  (today)
-//   - after sunrise, before sunset:  Set  (today)    then Rise (tomorrow)
-//   - after today's sunset:          Rise (tomorrow) then Set  (tomorrow)
-// Plus the next precipitation event today: "Rain HH:00" or "Snow HH:00"; if no
-// rain/snow is left today, shows "Cloudy" or "Sunny" from the current cloud
-// cover. Like the FX page, the blocking HTTPS GET runs in a background task.
+// Weather page (Open-Meteo -- free, no API key). Three stacked lines:
+//   1. Title  -- the *next* rain/snow within the 2-day window ("Rain HH:00",
+//      or "...+1" if it's tomorrow); "Cloudy"/"Sunny" only when nothing is
+//      forecast at all. Shrinks to fit so the "+1" form never clips.
+//   2. Temperature -- current outside temp (the headline value), just below.
+//   3. Sun times   -- next sunrise & next sunset on one compact line, earliest
+//      first: "R HH:MM  S HH:MM". Which pair/order is decided live from the
+//      clock (before dawn: Rise/Set today; daytime: Set today / Rise tomorrow;
+//      after sunset: Rise/Set tomorrow).
+// Like the FX page, the blocking HTTPS GET runs in a background task.
 
-// Location -- default Oslo, matching the clock's Europe/Oslo timezone. If you
-// change this, keep the timezone= parameter below in sync with the device tz,
-// so the hourly forecast lines up with the local clock.
-#define WEATHER_LAT "59.9139"
-#define WEATHER_LON "10.7522"
+// Location -- Trondheim, Norway. All of Norway is Europe/Oslo, so this still
+// matches the clock's timezone; the timezone= parameter below stays as-is. If
+// you move to a different tz, keep timezone= in sync so the hourly forecast
+// lines up with the local clock.
+#define WEATHER_LAT "63.4305"
+#define WEATHER_LON "10.3951"
 
 static const char *WEATHER_URL =
     "https://api.open-meteo.com/v1/forecast?latitude=" WEATHER_LAT
     "&longitude=" WEATHER_LON
+    "&current=temperature_2m"
     "&daily=sunrise,sunset&hourly=precipitation,snowfall,cloud_cover"
     "&timezone=Europe%2FOslo&forecast_days=2";  // 2 days: need tomorrow's sun times
 
@@ -47,7 +52,9 @@ static volatile int weatherSunsetTodayMin = 0;
 static volatile int weatherSunriseTomorrowMin = 0;
 static volatile int weatherSunsetTomorrowMin = 0;
 static volatile int weatherKind = WX_NONE;
-static volatile int weatherHour = 0;  // hour of the next precip (WX_RAIN/WX_SNOW)
+static volatile int weatherHour = 0;         // clock hour (0-23) of the next precip
+static volatile bool weatherNextDay = false; // that precip falls on tomorrow
+static volatile float weatherTempC = 0;      // current outside temperature (deg C)
 
 // Minutes-since-midnight from an ISO datetime like "2026-07-24T04:39".
 static int isoTimeToMinutes(const char *iso) {
@@ -81,6 +88,7 @@ static bool weatherFetch() {
     String body = http.getString();  // decode chunked before parsing
 
     JsonDocument filter;
+    filter["current"]["temperature_2m"] = true;
     filter["daily"]["sunrise"] = true;
     filter["daily"]["sunset"] = true;
     filter["hourly"]["precipitation"] = true;
@@ -103,31 +111,37 @@ static bool weatherFetch() {
       JsonArray cloud = doc["hourly"]["cloud_cover"];
 
       if (sr0[0] && ss0[0] && !precip.isNull()) {
+        weatherTempC = doc["current"]["temperature_2m"] | (float)NAN;
+
         weatherSunriseTodayMin = isoTimeToMinutes(sr0);
         weatherSunsetTodayMin = isoTimeToMinutes(ss0);
         // Tomorrow's pair; fall back to today's if the API omitted day 2.
         weatherSunriseTomorrowMin = sr1[0] ? isoTimeToMinutes(sr1) : weatherSunriseTodayMin;
         weatherSunsetTomorrowMin = ss1[0] ? isoTimeToMinutes(ss1) : weatherSunsetTodayMin;
 
-        // Next precipitation hour from the current hour through 23:00 today.
-        // (hourly index i == hour i, since the API is queried in local time.)
-        int kind = WX_NONE, hh = 0;
-        for (int i = nowTm.tm_hour; i < (int)precip.size() && i < 24; i++) {
-          if ((snow[i] | 0.0f) >= WEATHER_SNOW_TH) { kind = WX_SNOW; hh = i; break; }
-          if ((precip[i] | 0.0f) >= WEATHER_RAIN_TH) { kind = WX_RAIN; hh = i; break; }
+        // Soonest precipitation from the current hour through the end of the
+        // 2-day window (hourly index i == hours from midnight today, since the
+        // API is queried in local time; i >= 24 means tomorrow).
+        int kind = WX_NONE, idx = 0;
+        for (int i = nowTm.tm_hour; i < (int)precip.size(); i++) {
+          if ((snow[i] | 0.0f) >= WEATHER_SNOW_TH) { kind = WX_SNOW; idx = i; break; }
+          if ((precip[i] | 0.0f) >= WEATHER_RAIN_TH) { kind = WX_RAIN; idx = i; break; }
         }
-        if (kind == WX_NONE) {  // dry rest of today -> current sky
+        if (kind == WX_NONE) {  // nothing forecast at all -> current sky
           kind = ((cloud[nowTm.tm_hour] | 0) >= WEATHER_CLOUDY_PCT) ? WX_CLOUDY : WX_SUNNY;
         }
 
         weatherKind = kind;
-        weatherHour = hh;
+        weatherHour = idx % 24;       // wall-clock hour
+        weatherNextDay = (idx >= 24); // tomorrow?
         weatherValid = true;  // publish last
         ok = true;
-        Serial.print(F("WX: rise=")); Serial.print(weatherSunriseTodayMin);
+        Serial.print(F("WX: temp=")); Serial.print(weatherTempC);
+        Serial.print(F(" rise=")); Serial.print(weatherSunriseTodayMin);
         Serial.print(F(" set=")); Serial.print(weatherSunsetTodayMin);
         Serial.print(F(" kind=")); Serial.print(kind);
-        Serial.print(F(" nextHour=")); Serial.println(hh);
+        Serial.print(F(" nextHour=")); Serial.print(weatherHour);
+        Serial.print(F(" nextDay=")); Serial.println(weatherNextDay);
       }
     }
   } else {
@@ -163,26 +177,39 @@ inline void weatherBegin() {
   xTaskCreate(weatherTask, "weather", 16384, nullptr, 1, nullptr);
 }
 
-// Page: sunrise / sunset / next-precip-or-current-sky. Blinks until first fetch.
+// Page: next-precip title / temperature / sun times. Blinks until first fetch.
 inline void renderWeatherPage() {
   if (!weatherValid) {
     if ((millis() / 500) % 2 == 0) drawTitle("Weather");
     return;
   }
 
-  // Weather status as the page title.
-  char line[16];
+  // 1. Title: the soonest rain/snow (24h clock; "+1" if it's tomorrow), or the
+  //    current sky when nothing is forecast. drawTitleFit keeps the "+1" form
+  //    from clipping; the common "Rain HH:00" stays full-size and bold.
+  char line[20];
   switch (weatherKind) {
-    case WX_RAIN:   snprintf(line, sizeof(line), "Rain %02d:00", weatherHour); break;
-    case WX_SNOW:   snprintf(line, sizeof(line), "Snow %02d:00", weatherHour); break;
+    case WX_RAIN:
+    case WX_SNOW:
+      snprintf(line, sizeof(line), "%s %02d:00%s",
+               (weatherKind == WX_SNOW) ? "Snow" : "Rain",
+               weatherHour, weatherNextDay ? "+1" : "");
+      break;
     case WX_CLOUDY: snprintf(line, sizeof(line), "Cloudy"); break;
     case WX_SUNNY:  snprintf(line, sizeof(line), "Sunny"); break;
     default:        snprintf(line, sizeof(line), "--"); break;
   }
-  drawTitle(line);
+  drawTitleFit(line);
 
-  // Show the next sunrise & next sunset, earliest on top. Decided live from the
-  // current time so the lines flip as we cross today's sunrise/sunset.
+  // 2. Temperature -- the headline value, directly under the title.
+  char temp[12];
+  if (isnan(weatherTempC)) snprintf(temp, sizeof(temp), "--\xB0" "C");
+  else snprintf(temp, sizeof(temp), "%d\xB0" "C", (int)lroundf(weatherTempC));
+  u8g2.setFont(u8g2_font_6x10_tf);
+  drawCentered(temp, 26);
+
+  // 3. Next sunrise & next sunset on one compact line, earliest first. Decided
+  //    live from the clock so it flips as we cross today's sunrise/sunset.
   int nowMin = 0;
   struct tm nowTm;
   if (getLocalTime(&nowTm, 0)) nowMin = nowTm.tm_hour * 60 + nowTm.tm_min;
@@ -203,11 +230,11 @@ inline void renderWeatherPage() {
     riseFirst = true;
   }
 
-  char rise[16], set[16];
-  snprintf(rise, sizeof(rise), "Rise %02d:%02d", riseMin / 60, riseMin % 60);
-  snprintf(set, sizeof(set), "Set  %02d:%02d", setMin / 60, setMin % 60);
-
-  u8g2.setFont(u8g2_font_6x10_tf);
-  drawCentered(riseFirst ? rise : set, 24);
-  drawCentered(riseFirst ? set : rise, 38);
+  char rise[10], set[10], sun[24];
+  snprintf(rise, sizeof(rise), "R%02d:%02d", riseMin / 60, riseMin % 60);
+  snprintf(set, sizeof(set), "S%02d:%02d", setMin / 60, setMin % 60);
+  snprintf(sun, sizeof(sun), "%s-%s",
+           riseFirst ? rise : set, riseFirst ? set : rise);
+  u8g2.setFont(u8g2_font_5x7_tf);
+  drawCentered(sun, 38);  // drawCentered re-centers for the new (shorter) width
 }

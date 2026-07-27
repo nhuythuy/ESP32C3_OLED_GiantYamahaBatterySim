@@ -60,6 +60,21 @@ inline void drawTitle(const char *s) {
   u8g2.drawStr(x, 11, s);
 }
 
+// Like drawTitle() but shrinks the font (7x13B -> 6x10 -> 5x7) so a longer
+// title still fits the 72px width instead of clipping. Short titles pick the
+// bold 7x13B and look identical to drawTitle().
+inline void drawTitleFit(const char *s) {
+  const uint8_t *fonts[] = {u8g2_font_7x13B_tf, u8g2_font_6x10_tf, u8g2_font_5x7_tf};
+  for (int i = 0; i < 3; i++) {
+    u8g2.setFont(fonts[i]);
+    if (u8g2.getStrWidth(s) <= 72 || i == 2) break;
+  }
+  int w = u8g2.getStrWidth(s);
+  int x = (72 - w) / 2;
+  if (x < 0) x = 0;
+  u8g2.drawStr(x, 11, s);
+}
+
 // Draw text centered at baseline y, shrinking the font as needed to fit the
 // 72px width (tries 6x10, then 5x7, then the tiny 4x6). Handy for values of
 // unknown length such as an SSID or IP address.
