@@ -13,9 +13,36 @@
 #include "about_page.h"
 #include "power_save.h"
 
-// BOOT button ("BO0"/IO9) on the ESP32-C3. Active low: pressed pulls the line
-// to GND, so we enable the internal pull-up and treat LOW as "pressed".
+// Buttons. Both are active low: pressed pulls the line to GND, so we enable the
+// internal pull-up and treat LOW as "pressed". They are interchangeable -- either
+// one advances pages, double-clicks flip the display, and either wakes the board
+// out of power save.
+//
+//   BOOT_BTN_PIN (GPIO9) -- the on-board BOOT/"BO0" button.
+//   WAKE_BTN_PIN (GPIO3) -- optional external button: one leg to GPIO3, the other
+//     to GND. GPIO3 is deliberate: on the ESP32-C3 only the RTC pins GPIO0..GPIO5
+//     can wake the chip from *deep* sleep, and of those GPIO3 is the only one this
+//     project leaves free (0/1 = analog inputs, 2 = strapping pin, 4 = DHT11,
+//     5 = I2C SDA). Nothing needs to be wired for the firmware to work: with the
+//     internal pull-up the pin simply idles high and never reports a press.
 #define BOOT_BTN_PIN 9
+#define WAKE_BTN_PIN 3
+
+// Set to 1 once a button is actually wired to WAKE_BTN_PIN. Keep it 0 while that
+// pin is unconnected: floating on the internal ~45k pull-up it picks up enough
+// interference to register the odd phantom press (measured on this board: one in
+// ~85 s), and a single spurious press silently holds the board in normal mode for
+// another PS_ACTIVE_MS, quietly defeating power save. Fitting the button *with*
+// the external 10k pull-up to 3V3 lowers the impedance and removes the problem.
+#define USE_WAKE_BTN 0
+
+static const uint8_t BTN_PINS[] = {
+  BOOT_BTN_PIN,
+#if USE_WAKE_BTN
+  WAKE_BTN_PIN,
+#endif
+};
+static const size_t BTN_COUNT = sizeof(BTN_PINS) / sizeof(BTN_PINS[0]);
 
 // Page-switching timing.
 static const unsigned long AUTO_SWITCH_MS = 3000;     // auto-advance interval
@@ -61,36 +88,50 @@ static void nextPage() {
   currentPage = (currentPage + 1) % PAGE_COUNT;
 }
 
-// BOOT button: debounced falling-edge detector. Returns true exactly once per
-// physical press. The state is at file scope so buttonSyncAfterWake() can rebase
-// it after a press that woke the board out of light sleep.
-static int btnLastRaw = HIGH;
-static int btnStable = HIGH;
-static unsigned long btnLastChangeMs = 0;
+// Buttons: debounced falling-edge detector over every pin in BTN_PINS. Returns
+// true exactly once per physical press, on whichever button was pressed -- they
+// are equivalent, so nothing downstream cares which one it was. The state is at
+// file scope so buttonSyncAfterWake() can rebase it after a press that woke the
+// board out of light sleep.
+static int btnLastRaw[BTN_COUNT];
+static int btnStable[BTN_COUNT];
+static unsigned long btnLastChangeMs[BTN_COUNT];
 
 static bool buttonPressed() {
-  int raw = digitalRead(BOOT_BTN_PIN);
   unsigned long now = millis();
+  bool pressed = false;
 
-  if (raw != btnLastRaw) {
-    btnLastRaw = raw;
-    btnLastChangeMs = now;
+  // Every pin is polled on every call (no early return) so their debounce state
+  // stays current even when another button is the one that fired.
+  for (size_t i = 0; i < BTN_COUNT; i++) {
+    int raw = digitalRead(BTN_PINS[i]);
+    if (raw != btnLastRaw[i]) {
+      btnLastRaw[i] = raw;
+      btnLastChangeMs[i] = now;
+    }
+    // Accept the new level once it has been stable past the debounce window.
+    if ((now - btnLastChangeMs[i]) >= DEBOUNCE_MS && raw != btnStable[i]) {
+      btnStable[i] = raw;
+      if (btnStable[i] == LOW) {  // just pressed
+        pressed = true;
+        Serial.print(F("BTN: press on GPIO"));  // which button, for diagnosis
+        Serial.println(BTN_PINS[i]);
+      }
+    }
   }
-  // Accept the new level once it has been stable past the debounce window.
-  if ((now - btnLastChangeMs) >= DEBOUNCE_MS && raw != btnStable) {
-    btnStable = raw;
-    if (btnStable == LOW) return true;  // just pressed
-  }
-  return false;
+  return pressed;
 }
 
 // The press that ends a light sleep is not seen as an edge (the level changed
-// while the CPU was stopped), so adopt the current level as the baseline: that
+// while the CPU was stopped), so adopt the current levels as the baseline: that
 // press has already done its job (waking us) and only the *next* one should
 // count as a click.
 static void buttonSyncAfterWake() {
-  btnLastRaw = btnStable = digitalRead(BOOT_BTN_PIN);
-  btnLastChangeMs = millis();
+  unsigned long now = millis();
+  for (size_t i = 0; i < BTN_COUNT; i++) {
+    btnLastRaw[i] = btnStable[i] = digitalRead(BTN_PINS[i]);
+    btnLastChangeMs[i] = now;
+  }
   clickPending = false;
 }
 
@@ -175,7 +216,10 @@ void setup() {
   Serial.println(F("\n--- NTP Clock + DHT11 on 0.42\" OLED ---"));
 
   displayBegin();
-  pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
+  for (size_t i = 0; i < BTN_COUNT; i++) {
+    pinMode(BTN_PINS[i], INPUT_PULLUP);  // idles high, so an unwired pin is inert
+    btnLastRaw[i] = btnStable[i] = HIGH;
+  }
   dhtBegin();
   analogBegin();
   mqttReportBegin();
@@ -185,8 +229,8 @@ void setup() {
   // Start WiFi (non-blocking, multi-AP) so pages keep switching while it connects.
   wifiBegin();
 
-  // Normal mode for PS_ACTIVE_MS from here, then power save until a BOOT press.
-  powerSaveBegin(BOOT_BTN_PIN);
+  // Normal mode for PS_ACTIVE_MS from here, then power save until a button press.
+  powerSaveBegin(BTN_PINS, BTN_COUNT);
 
   unsigned long now = millis();
   lastAutoSwitchMs = now;

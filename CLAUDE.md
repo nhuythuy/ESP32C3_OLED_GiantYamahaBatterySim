@@ -120,11 +120,25 @@ shows `Min: 0 / Day: 0` when the broker is disconnected.
 |-----|-----|
 | GPIO5 / GPIO6 | OLED I2C SDA / SCL |
 | GPIO9 | BOOT button |
+| GPIO3 | Second button (optional, external: pin → button → GND; `USE_WAKE_BTN`) |
 | GPIO4 | DHT11 data |
 | GPIO0 / GPIO1 | Analog inputs A0 / A1 (ADC1_CH0 / CH1) |
 
 - Avoid strapping pins **GPIO2 / GPIO8 / GPIO9** for new peripherals.
 - Only **ADC1 (GPIO0–GPIO4)** works while WiFi is on — ADC2 is claimed by the radio.
+- **GPIO0–GPIO5 are the only deep-sleep-capable wake pins** on the C3. GPIO3 is
+  reserved for the second button precisely for that: it is the only one of those
+  six this project leaves free, so moving to deep sleep later needs no rewiring.
+- ⚠️ **Do not enable an input for a button that is not fitted.** Buttons are
+  active-low on the internal ~45k pull-up; left floating, GPIO3 picks up enough
+  interference to register an occasional phantom press (measured: one in ~85 s),
+  and one spurious press silently keeps the board in normal mode for another
+  `PS_ACTIVE_MS` — power save appears to be broken with nothing in the log to
+  explain it. Hence `USE_WAKE_BTN` defaults to 0; set it to 1 after wiring the
+  button *and* an external 10k pull-up to 3V3, which fixes the impedance properly.
+- Every button in `BTN_PINS[]` is equivalent: advances pages, double-click flips
+  the display, and wakes from power save. Add a pin to that array (and to nothing
+  else) to add a button.
 
 ### 10. ADC
 
@@ -188,8 +202,12 @@ Rules of thumb for changes here:
   WiFi/MQTT dependencies.
 - No CPU-frequency scaling: the DHT11 bit-banging and USB-CDC serial are timing
   sensitive, and the CPU is light-sleeping ~95 % of the time anyway.
-- Light sleep suspends USB-CDC serial, so the monitor drops out while the board
-  sleeps. Set `PS_USE_LIGHT_SLEEP = false` to keep the CPU awake when debugging.
+- Light sleep suspends USB-CDC serial, so `pio device monitor` and uploads cannot
+  reach a sleeping board. `PS_SKIP_SLEEP_ON_USB` (default on) therefore skips light
+  sleep whenever a USB host is present (`HWCDC::isPlugged()`, driven by USB SOF
+  packets — a computer sends them, a plain charger does not), so development needs
+  no wake press. The display still blanks and reports keep their schedule; only the
+  CPU stays awake. `PS_USE_LIGHT_SLEEP = false` disables light sleep entirely.
 
 ### 13. Dependencies
 

@@ -43,6 +43,15 @@ static const unsigned long PS_SENSOR_WAIT_MS = 6000;
 // light sleep also suspends the USB-CDC serial link while the board is asleep.
 static const bool PS_USE_LIGHT_SLEEP = true;
 
+// Don't light-sleep while a USB host is attached. Light sleep clock-gates the
+// USB-Serial-JTAG peripheral, so `pio device monitor` and firmware uploads fail
+// until the board is woken by hand -- easy to forget. While a computer is plugged
+// in there is no battery to save anyway, so the CPU stays awake (~25 mA) and USB
+// keeps working; the display still blanks and reports still go out on the normal
+// PS_CYCLE_MS schedule. On battery (or a dumb charger, which sends no USB frames)
+// full light sleep runs as usual. Set to false to always light-sleep.
+static const bool PS_SKIP_SLEEP_ON_USB = true;
+
 // Sleep is taken in chunks of this length rather than one long block, so the
 // BOOT button is *also* polled the normal debounced way a few times a second.
 // GPIO wake-up ends a chunk instantly when it works; the polling is the belt-and
@@ -52,20 +61,44 @@ static const bool PS_USE_LIGHT_SLEEP = true;
 static const unsigned long PS_SLEEP_CHUNK_MS = 250;
 
 // --- State -------------------------------------------------------------------
+static const size_t PS_MAX_WAKE_PINS = 4;
+
 static bool psSaving = false;
-static unsigned long psLastActivityMs = 0;  // last BOOT press (or boot)
+static unsigned long psLastActivityMs = 0;  // last button press (or boot)
 static unsigned long psCycleStartMs = 0;    // start of the current save-mode cycle
 static bool psCycleDone = true;             // this cycle's report is handled
 static bool psSleepLogged = false;          // logged this sleep window already
-static uint8_t psWakePin = 0;               // button pin that wakes us from sleep
+static uint8_t psWakePins[PS_MAX_WAKE_PINS];  // button pins that wake us
+static size_t psWakePinCount = 0;
 
 inline bool powerSaveIsSaving() { return psSaving; }
 
-// Remember which pin wakes the board and start the first ACTIVE window. Call
-// once from setup(), after pinMode() on the button.
-inline void powerSaveBegin(uint8_t wakePin) {
-  psWakePin = wakePin;
+// Remember which pins wake the board and start the first ACTIVE window. Call
+// once from setup(), after pinMode() on the buttons. Any of the pins going low
+// ends a sleep, so several buttons can serve as the wake source.
+inline void powerSaveBegin(const uint8_t *wakePins, size_t count) {
+  psWakePinCount = (count > PS_MAX_WAKE_PINS) ? PS_MAX_WAKE_PINS : count;
+  for (size_t i = 0; i < psWakePinCount; i++) psWakePins[i] = wakePins[i];
   psLastActivityMs = millis();
+}
+
+// True while any wake button is held down (active-low).
+static bool psAnyWakePinLow() {
+  for (size_t i = 0; i < psWakePinCount; i++) {
+    if (digitalRead(psWakePins[i]) == LOW) return true;
+  }
+  return false;
+}
+
+// True while a USB host is actively talking to the board. Driven by USB SOF
+// packets, which a computer sends every 1 ms and a plain charger never does, so
+// this reads as "sitting on the bench" rather than merely "powered".
+static bool psUsbHostPresent() {
+#if ARDUINO_USB_CDC_ON_BOOT
+  return HWCDC::isPlugged();
+#else
+  return false;
+#endif
 }
 
 // Enter save mode: blank the panel and arm the first sleep. The cycle is marked
@@ -137,13 +170,25 @@ inline bool powerSaveIdle() {
   unsigned long chunkMs = (remainMs < PS_SLEEP_CHUNK_MS) ? remainMs : PS_SLEEP_CHUNK_MS;
 
   if (!PS_USE_LIGHT_SLEEP) {
-    delay(20);  // just idle; the button is polled normally by main
+    delay(20);  // just idle; the buttons are polled normally by main
+    return false;
+  }
+  if (PS_SKIP_SLEEP_ON_USB && psUsbHostPresent()) {
+    if (!psSleepLogged) {
+      psSleepLogged = true;
+      Serial.println(F("PS: USB host attached -> staying awake (upload/monitor OK)"));
+    }
+    delay(20);
     return false;
   }
 
   // Timer wake-up ends the chunk; level-triggered GPIO wake-up ends it early, as
-  // soon as the (active-low) button is pressed.
-  esp_err_t gpioErr = gpio_wakeup_enable((gpio_num_t)psWakePin, GPIO_INTR_LOW_LEVEL);
+  // soon as one of the (active-low) buttons is pressed.
+  esp_err_t gpioErr = ESP_OK;
+  for (size_t i = 0; i < psWakePinCount; i++) {
+    esp_err_t e = gpio_wakeup_enable((gpio_num_t)psWakePins[i], GPIO_INTR_LOW_LEVEL);
+    if (e != ESP_OK) gpioErr = e;
+  }
   if (gpioErr == ESP_OK) gpioErr = esp_sleep_enable_gpio_wakeup();
   esp_sleep_enable_timer_wakeup((uint64_t)chunkMs * 1000ULL);
 
@@ -151,7 +196,7 @@ inline bool powerSaveIdle() {
     psSleepLogged = true;
     Serial.print(F("PS: sleeping ~"));
     Serial.print(remainMs / 1000);
-    Serial.print(F(" s, BOOT wakes it (gpio wakeup "));
+    Serial.print(F(" s, button wakes it (gpio wakeup "));
     Serial.print(gpioErr == ESP_OK ? F("armed)") : F("FAILED, polling only)"));
     Serial.println();
     Serial.flush();  // drain the log before the USB/UART stops
@@ -160,23 +205,25 @@ inline bool powerSaveIdle() {
   esp_err_t err = esp_light_sleep_start();
 
   // Light sleep resets pin configuration on the ESP32-C3, so re-apply the
-  // button's pull-up: without it the level read below (and the next wake-up)
+  // buttons' pull-ups: without them the levels read below (and the next wake-up)
   // would be meaningless. Same reason displayWake() rebuilds the I2C bus.
-  pinMode(psWakePin, INPUT_PULLUP);
+  for (size_t i = 0; i < psWakePinCount; i++) pinMode(psWakePins[i], INPUT_PULLUP);
 
   bool byButton;
   if (err == ESP_OK) {
     byButton = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO);
   } else {
-    // Sleep rejected because a wake-up source was already active -- normally the
+    // Sleep rejected because a wake-up source was already active -- normally a
     // button being held down. Count that as a wake; otherwise just yield, so a
     // rejected sleep can never turn into a full-speed spin.
-    byButton = (digitalRead(psWakePin) == LOW);
+    byButton = psAnyWakePinLow();
     if (!byButton) delay(20);
   }
 
-  gpio_wakeup_disable((gpio_num_t)psWakePin);
+  for (size_t i = 0; i < psWakePinCount; i++) {
+    gpio_wakeup_disable((gpio_num_t)psWakePins[i]);
+  }
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-  if (byButton) Serial.println(F("PS: BOOT pressed -> waking"));
+  if (byButton) Serial.println(F("PS: button pressed -> waking"));
   return byButton;
 }
