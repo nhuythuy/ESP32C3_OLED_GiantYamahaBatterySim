@@ -118,6 +118,24 @@ inline void displayToggleFlip() {
   displayPrefs.putBool("flip", displayFlipped);  // remember for next power-up
 }
 
+// Put the panel to sleep: blanks it and switches the SSD1306 into its display-off
+// state (charge pump and oscillator off, a few uA instead of several mA). Used by
+// power-save mode; the panel keeps no useful state, so waking re-initializes it.
+inline void displaySleep() {
+  u8g2.setPowerSave(1);
+}
+
+// Wake the panel. The init sequence is re-sent (cheap, ~1 ms) so the controller
+// is in a known state even if it lost its registers while the CPU slept; the
+// saved 180-degree orientation is re-applied afterwards because initDisplay()
+// resets it.
+inline void displayWake() {
+  u8g2.initDisplay();
+  u8g2.setFlipMode(displayFlipped ? 1 : 0);
+  u8g2.clearDisplay();
+  u8g2.setPowerSave(0);
+}
+
 // Render one page as a complete frame (clear -> draw -> flush to the panel).
 inline void displayRenderPage(PageRenderFn render) {
   u8g2.clearBuffer();

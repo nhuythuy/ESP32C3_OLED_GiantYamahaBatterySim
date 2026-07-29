@@ -13,6 +13,8 @@ framework). It shows a multi-page display and publishes sensor data over MQTT:
 - **Analog** page — two ADC input voltages.
 - **MQTT** page — publish-rate stats (last minute / last day).
 - Publishes DHT11 readings as JSON to a HiveMQ Cloud broker every 10 s.
+- **Power save** — after 1 minute without a BOOT press the display goes black and
+  the board only wakes once a minute to publish one reading (see §12).
 
 ## Build / flash / monitor
 
@@ -46,6 +48,7 @@ its data and its rendering**. Current modules:
 | `exchange_page.h` | NOK/VND + USD/NOK rates, fetched in a background task. |
 | `weather_page.h` | Sunrise/sunset + next rain/snow (or sky), fetched in a background task. |
 | `about_page.h` | Connected WiFi SSID + IP address. |
+| `power_save.h` | Normal/power-save mode machine: idle timeout, panel off, CPU light sleep, BOOT-button wake-up. |
 
 ### 2. Header-only, single translation unit
 
@@ -107,6 +110,9 @@ shows `Min: 0 / Day: 0` when the broker is disconnected.
 - GPIO9, active-low, `INPUT_PULLUP`, debounced falling-edge detection.
 - First press pauses auto-switching on the current page; each further press
   advances one page; 10 s of inactivity resumes auto-switching.
+- Double press flips the display 180°; the orientation is persisted in NVS.
+- In power save the button is the wake-up source, and that press *only* wakes the
+  board — it is not also counted as a page click (see §12).
 
 ### 9. Pin map (ESP32-C3)
 
@@ -134,7 +140,37 @@ external divider; never exceed ~3.3 V on a pin.
 - `setInsecure()` (skip cert validation) is used for the demo; pin HiveMQ's CA
   with `setCACert(...)` for production.
 
-### 12. Dependencies
+### 12. Power save (`power_save.h`)
+
+Two modes, driven by BOOT-button activity:
+
+- **ACTIVE** — everything as described above. Entered at boot and on every press;
+  lasts `PS_ACTIVE_MS` (1 min) after the last press.
+- **SAVING** — panel off (`displaySleep()`), no rendering, background fetch tasks
+  paused (they poll `powerSaveIsSaving()`). Every `PS_CYCLE_MS` (1 min) the board
+  wakes, brings the radio up (`wifiResume()`), reads the DHT11 and publishes one
+  report (`mqttPublishReading()`), then drops the network
+  (`mqttReportSuspend()` + `wifiSuspend()`) and light-sleeps out the rest of the
+  cycle. `PS_WINDOW_MS` (20 s) caps the awake time when the network is down.
+
+Rules of thumb for changes here:
+
+- **Light sleep, not deep sleep**: on the ESP32-C3 deep-sleep GPIO wake-up only
+  works on RTC pins **GPIO0–GPIO5**, and BOOT is GPIO9 — only light sleep can be
+  woken by that button. Light sleep also keeps RAM, `millis()` and the RTC time,
+  so no module needs to re-initialize after waking.
+- The **radio is switched off** between reports rather than left associated (an
+  association would not survive a minute of sleep); MQTT is torn down first so
+  the next cycle reconnects cleanly instead of writing to a dead socket.
+- `power_save.h` owns only the mode + sleep mechanics; **`main.cpp` drives the
+  network side** of a cycle (`powerSaveLoop()`), keeping the module free of
+  WiFi/MQTT dependencies.
+- No CPU-frequency scaling: the DHT11 bit-banging and USB-CDC serial are timing
+  sensitive, and the CPU is light-sleeping ~95 % of the time anyway.
+- Light sleep suspends USB-CDC serial, so the monitor drops out while the board
+  sleeps. Set `PS_USE_LIGHT_SLEEP = false` to keep the CPU awake when debugging.
+
+### 13. Dependencies
 
 Add libraries to `platformio.ini` under `lib_deps`.
 

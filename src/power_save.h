@@ -1,0 +1,138 @@
+#pragma once
+#include <Arduino.h>
+#include <esp_sleep.h>
+#include <driver/gpio.h>
+
+#include "display.h"
+
+// Power-save mode: the two-state "is anybody watching?" machine.
+//
+//   ACTIVE  -- everything as before: pages switch, sensors are read, MQTT
+//              publishes every MQTT_PUBLISH_MS. Entered at boot and on every
+//              BOOT-button press; lasts PS_ACTIVE_MS after the last press.
+//   SAVING  -- the panel is off and nothing is drawn. Once every PS_CYCLE_MS the
+//              board wakes, reads the DHT11, publishes one MQTT report, and goes
+//              back to sleep. A BOOT press returns it to ACTIVE for another
+//              PS_ACTIVE_MS.
+//
+// This module owns the *mode* plus the sleep mechanics (panel off, CPU light
+// sleep, button wake-up). It deliberately knows nothing about WiFi/MQTT: main.cpp
+// drives the network side of a save-mode cycle (see powerSaveLoop() there), and
+// the background fetch tasks simply idle while powerSaveIsSaving() is true.
+//
+// Why *light* sleep and not deep sleep: on the ESP32-C3 deep-sleep GPIO wake-up
+// only works on the RTC pins GPIO0-GPIO5, and the BOOT button sits on GPIO9. Any
+// GPIO can wake the chip from light sleep, so light sleep is what lets the button
+// bring the board back. Light sleep also keeps RAM, the RTC clock (so the NTP
+// time survives) and millis(), which keeps the rest of the code unchanged.
+
+// --- Tunables ----------------------------------------------------------------
+static const unsigned long PS_ACTIVE_MS = 60000;         // normal window after a press
+static const unsigned long PS_CYCLE_MS = 60000;          // save-mode report interval
+static const unsigned long PS_WINDOW_MS = 20000;          // max awake time per report
+
+// Light sleep stops the CPU (~hundreds of uA) between reports. Set to false to
+// keep the CPU running and only blank the display -- useful when debugging, since
+// light sleep also suspends the USB-CDC serial link while the board is asleep.
+static const bool PS_USE_LIGHT_SLEEP = true;
+
+// --- State -------------------------------------------------------------------
+static bool psSaving = false;
+static unsigned long psLastActivityMs = 0;  // last BOOT press (or boot)
+static unsigned long psCycleStartMs = 0;    // start of the current save-mode cycle
+static bool psCycleDone = true;             // this cycle's report is handled
+static uint8_t psWakePin = 0;               // button pin that wakes us from sleep
+
+inline bool powerSaveIsSaving() { return psSaving; }
+
+// Remember which pin wakes the board and start the first ACTIVE window. Call
+// once from setup(), after pinMode() on the button.
+inline void powerSaveBegin(uint8_t wakePin) {
+  psWakePin = wakePin;
+  psLastActivityMs = millis();
+}
+
+// Enter save mode: blank the panel and arm the first sleep. The cycle is marked
+// done so we sleep first and publish PS_CYCLE_MS from now (active mode has just
+// been publishing every 10 s, so there is nothing new to report yet).
+static void powerSaveEnter() {
+  psSaving = true;
+  psCycleStartMs = millis();
+  psCycleDone = true;
+  displaySleep();
+  Serial.println(F("PS: power save on (display off, 1 report/min)"));
+}
+
+// Called on every BOOT press: keeps ACTIVE alive another PS_ACTIVE_MS and, when
+// we were saving, brings the display back.
+inline void powerSaveNoteActivity() {
+  psLastActivityMs = millis();
+  if (psSaving) {
+    psSaving = false;
+    displayWake();
+    Serial.println(F("PS: power save off (normal mode)"));
+  }
+}
+
+// Call every loop. In ACTIVE it enters save mode once the idle window expires;
+// in SAVING it starts a new report cycle when the previous one has elapsed.
+inline void powerSaveUpdate() {
+  unsigned long now = millis();
+  if (!psSaving) {
+    if ((now - psLastActivityMs) >= PS_ACTIVE_MS) powerSaveEnter();
+    return;
+  }
+  if (psCycleDone && (now - psCycleStartMs) >= PS_CYCLE_MS) {
+    psCycleStartMs = now;
+    psCycleDone = false;  // time for this cycle's reading + publish
+  }
+}
+
+// True while this save-mode cycle still owes a report.
+inline bool powerSaveWorkPending() { return psSaving && !psCycleDone; }
+
+// Mark this cycle's report as handled (published, or given up on).
+inline void powerSaveWorkDone() { psCycleDone = true; }
+
+// True once the awake window has run too long -- stop waiting for the network
+// and sleep instead of draining the battery on a broken connection.
+inline bool powerSaveWindowExpired() {
+  return (millis() - psCycleStartMs) >= PS_WINDOW_MS;
+}
+
+// Sleep until the end of the current cycle. Returns true when a BOOT press ended
+// the sleep, i.e. the caller should go back to normal mode.
+inline bool powerSaveIdle() {
+  unsigned long elapsed = millis() - psCycleStartMs;
+  if (elapsed >= PS_CYCLE_MS) return false;  // cycle over; powerSaveUpdate() rolls it
+  unsigned long remainMs = PS_CYCLE_MS - elapsed;
+
+  if (!PS_USE_LIGHT_SLEEP) {
+    delay(20);  // just idle; the button is polled normally by main
+    return false;
+  }
+
+  // Timer wake-up ends the sleep at the next report; level-triggered GPIO
+  // wake-up ends it as soon as the (active-low) button is pressed.
+  esp_sleep_enable_timer_wakeup((uint64_t)remainMs * 1000ULL);
+  gpio_wakeup_enable((gpio_num_t)psWakePin, GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+
+  Serial.flush();  // drain the log before the UART/USB stops
+  esp_err_t err = esp_light_sleep_start();
+
+  bool byButton;
+  if (err == ESP_OK) {
+    byButton = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO);
+  } else {
+    // Sleep rejected because a wake-up source was already active -- normally the
+    // button being held down. Count that as a wake; otherwise just yield, so a
+    // rejected sleep can never turn into a full-speed spin.
+    byButton = (digitalRead(psWakePin) == LOW);
+    if (!byButton) delay(20);
+  }
+
+  gpio_wakeup_disable((gpio_num_t)psWakePin);
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  return byButton;
+}

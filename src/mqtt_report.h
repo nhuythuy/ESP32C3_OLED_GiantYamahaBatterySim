@@ -47,19 +47,11 @@ static bool mqttEnsureConnected() {
   return false;
 }
 
-// Call every loop. Keeps the connection alive and publishes a JSON reading
-// every MQTT_PUBLISH_MS, e.g. {"temperature":23.4,"humidity":45}. When the
-// sensor is not connected the fields are published as null.
-inline void mqttReportUpdate() {
-  mqttClient.loop();  // service keepalive/ACKs -- must run frequently
-  mqttStatsSetConnected(mqttClient.connected());  // drives the MQTT page display
-
-  static unsigned long lastPublishMs = 0;
-  unsigned long now = millis();
-  if ((now - lastPublishMs) < MQTT_PUBLISH_MS) return;
-  lastPublishMs = now;
-
-  if (!mqttEnsureConnected()) return;  // retry on the next tick
+// Publish one reading now, connecting to the broker first if needed. Returns
+// true when the broker accepted the message. Called on the active-mode timer
+// below and once per cycle by power-save mode.
+inline bool mqttPublishReading() {
+  if (!mqttEnsureConnected()) return false;  // offline; caller retries later
 
   DhtReading r = dhtRead();
   char payload[64];
@@ -77,4 +69,29 @@ inline void mqttReportUpdate() {
   Serial.print(F("MQTT publish "));
   Serial.print(ok ? F("OK: ") : F("FAILED: "));
   Serial.println(payload);
+  return ok;
+}
+
+// Call every loop. Keeps the connection alive and publishes a JSON reading
+// every MQTT_PUBLISH_MS, e.g. {"temperature":23.4,"humidity":45}. When the
+// sensor is not connected the fields are published as null.
+inline void mqttReportUpdate() {
+  mqttClient.loop();  // service keepalive/ACKs -- must run frequently
+  mqttStatsSetConnected(mqttClient.connected());  // drives the MQTT page display
+
+  static unsigned long lastPublishMs = 0;
+  unsigned long now = millis();
+  if ((now - lastPublishMs) < MQTT_PUBLISH_MS) return;
+  lastPublishMs = now;
+
+  mqttPublishReading();
+}
+
+// Drop the session and close the socket. Power-save mode calls this before the
+// radio goes off, so the next mqttPublishReading() does a clean reconnect
+// instead of writing into a socket that died with the WiFi link.
+inline void mqttReportSuspend() {
+  if (mqttClient.connected()) mqttClient.disconnect();
+  mqttTlsClient.stop();
+  mqttStatsSetConnected(false);
 }

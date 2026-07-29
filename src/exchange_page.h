@@ -6,6 +6,7 @@
 #include <ArduinoJson.h>
 
 #include "display.h"
+#include "power_save.h"  // powerSaveIsSaving(): pause fetching while asleep
 
 // Exchange-rate page: shows NOK->VND (N/V) and USD->NOK (U/N).
 //
@@ -98,6 +99,12 @@ static void exchangeTask(void *arg) {
   unsigned long lastFetch = 0;
   bool everFetched = false;
   for (;;) {
+    // In power-save mode this page is not visible, so skip the fetch entirely
+    // rather than spend the radio time on it; we refresh when the board wakes.
+    if (powerSaveIsSaving()) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
     unsigned long now = millis();
     if (!everFetched || (now - lastFetch) >= EXCHANGE_FETCH_MS) {
       if (exchangeFetch()) {

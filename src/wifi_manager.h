@@ -55,3 +55,20 @@ inline void wifiUpdate() {
     wifiStartAttempt(wifiNextValid(wifiIdx));
   }
 }
+
+// Switch the radio off completely. Used by power-save mode between reports: the
+// WiFi front-end is by far the biggest consumer, so it is stopped rather than
+// left associated (an association could not survive a minute of light sleep
+// anyway). Reassociating on wake costs a second or two.
+inline void wifiSuspend() {
+  WiFi.disconnect(true);   // true: also switch the radio off
+  WiFi.mode(WIFI_OFF);
+}
+
+// Bring the radio back and start associating again, retrying the AP we used last
+// (wifiIdx) so the common case reconnects on the first attempt.
+inline void wifiResume() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);  // WIFI_OFF cleared the setting; this manager owns retries
+  wifiStartAttempt(wifiIdx);
+}

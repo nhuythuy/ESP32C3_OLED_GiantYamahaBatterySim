@@ -8,6 +8,7 @@
 #include <math.h>
 
 #include "display.h"
+#include "power_save.h"  // powerSaveIsSaving(): pause fetching while asleep
 
 // Weather page (Open-Meteo -- free, no API key). Three stacked lines:
 //   1. Title  -- the *next* rain/snow within the 2-day window ("Rain HH:00",
@@ -157,6 +158,12 @@ static void weatherTask(void *arg) {
   unsigned long lastFetch = 0;
   bool ever = false;
   for (;;) {
+    // Power-save mode: the page is not visible and the radio is mostly off, so
+    // skip the fetch; it refreshes as soon as the board is woken up again.
+    if (powerSaveIsSaving()) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
     unsigned long nowMs = millis();
     if (!ever || (nowMs - lastFetch) >= WEATHER_FETCH_MS) {
       if (weatherFetch()) {

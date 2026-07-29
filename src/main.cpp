@@ -11,6 +11,7 @@
 #include "exchange_page.h"
 #include "weather_page.h"
 #include "about_page.h"
+#include "power_save.h"
 
 // BOOT button ("BO0"/IO9) on the ESP32-C3. Active low: pressed pulls the line
 // to GND, so we enable the internal pull-up and treat LOW as "pressed".
@@ -53,30 +54,102 @@ static unsigned long lastRenderMs = 0;
 static bool clickPending = false;
 static unsigned long firstClickMs = 0;
 
+// Power-save bookkeeping: true while the radio is off between reports.
+static bool netSuspended = false;
+
 static void nextPage() {
   currentPage = (currentPage + 1) % PAGE_COUNT;
 }
 
 // BOOT button: debounced falling-edge detector. Returns true exactly once per
-// physical press.
-static bool buttonPressed() {
-  static int lastRaw = HIGH;
-  static int stable = HIGH;
-  static unsigned long lastChangeMs = 0;
+// physical press. The state is at file scope so buttonSyncAfterWake() can rebase
+// it after a press that woke the board out of light sleep.
+static int btnLastRaw = HIGH;
+static int btnStable = HIGH;
+static unsigned long btnLastChangeMs = 0;
 
+static bool buttonPressed() {
   int raw = digitalRead(BOOT_BTN_PIN);
   unsigned long now = millis();
 
-  if (raw != lastRaw) {
-    lastRaw = raw;
-    lastChangeMs = now;
+  if (raw != btnLastRaw) {
+    btnLastRaw = raw;
+    btnLastChangeMs = now;
   }
   // Accept the new level once it has been stable past the debounce window.
-  if ((now - lastChangeMs) >= DEBOUNCE_MS && raw != stable) {
-    stable = raw;
-    if (stable == LOW) return true;  // just pressed
+  if ((now - btnLastChangeMs) >= DEBOUNCE_MS && raw != btnStable) {
+    btnStable = raw;
+    if (btnStable == LOW) return true;  // just pressed
   }
   return false;
+}
+
+// The press that ends a light sleep is not seen as an edge (the level changed
+// while the CPU was stopped), so adopt the current level as the baseline: that
+// press has already done its job (waking us) and only the *next* one should
+// count as a click.
+static void buttonSyncAfterWake() {
+  btnLastRaw = btnStable = digitalRead(BOOT_BTN_PIN);
+  btnLastChangeMs = millis();
+  clickPending = false;
+}
+
+// Leave power-save mode: display back on, radio back on, and the page timers
+// rebased so the first frame after waking is shown for a full interval.
+static void leavePowerSave() {
+  powerSaveNoteActivity();  // also resets the idle window and wakes the panel
+  if (netSuspended) {
+    wifiResume();
+    netSuspended = false;
+  }
+  unsigned long now = millis();
+  lastButtonMs = now;
+  lastAutoSwitchMs = now;
+  lastRenderMs = now - RENDER_INTERVAL_MS;  // draw immediately
+}
+
+// One iteration of the power-save loop, called from loop() instead of the normal
+// work while saving. Two halves of a PS_CYCLE_MS cycle:
+//   1. Awake: get online, take a fresh DHT11 sample, publish one MQTT report.
+//   2. Asleep: radio and panel off, CPU in light sleep until the next cycle (or
+//      until the BOOT button wakes us, which returns to normal mode).
+static void powerSaveLoop() {
+  if (powerSaveWorkPending()) {
+    if (netSuspended) {
+      wifiResume();
+      netSuspended = false;
+    }
+    wifiUpdate();   // reassociate after the sleep
+    clockUpdate();  // starts NTP if it never ran
+    dhtRead();      // throttled internally; retries while we wait for the network
+
+    static unsigned long lastTryMs = 0;
+    unsigned long now = millis();
+    bool published = false;
+    if (WiFi.status() == WL_CONNECTED && (now - lastTryMs) >= 2000) {
+      lastTryMs = now;                        // the TLS connect blocks ~1-2 s
+      published = mqttPublishReading();
+    }
+    if (published) {
+      powerSaveWorkDone();
+    } else if (powerSaveWindowExpired()) {
+      Serial.println(F("PS: no report this cycle (offline)"));
+      powerSaveWorkDone();  // don't stay awake on a broken link
+    }
+    delay(5);
+    return;
+  }
+
+  // Reported already -> shut the network down and sleep out the rest of the cycle.
+  if (!netSuspended) {
+    mqttReportSuspend();
+    wifiSuspend();
+    netSuspended = true;
+  }
+  if (powerSaveIdle()) {  // a BOOT press ended the sleep
+    buttonSyncAfterWake();
+    leavePowerSave();
+  }
 }
 
 void setup() {
@@ -95,6 +168,9 @@ void setup() {
   // Start WiFi (non-blocking, multi-AP) so pages keep switching while it connects.
   wifiBegin();
 
+  // Normal mode for PS_ACTIVE_MS from here, then power save until a BOOT press.
+  powerSaveBegin(BOOT_BTN_PIN);
+
   unsigned long now = millis();
   lastAutoSwitchMs = now;
   lastRenderMs = now;
@@ -103,25 +179,40 @@ void setup() {
 void loop() {
   unsigned long now = millis();
 
-  wifiUpdate();        // cycles through WiFi APs until one connects
-  clockUpdate();       // kicks off NTP once WiFi is up
-  mqttReportUpdate();  // publishes temp/humidity JSON every 10 s
-
   // 1. Handle the BOOT button, distinguishing single vs. double click.
+  //    In power save -> the press only wakes the board (normal mode for another
+  //    PS_ACTIVE_MS); it is not also treated as a page click.
   //    Single click -> unchanged behavior (pause auto-switch, then advance pages).
   //    Double click -> flip the display 180 degrees ("upside down").
   //    A lone press is deferred by DOUBLE_CLICK_MS to watch for a second press;
   //    that window is short enough to be imperceptible on a single click.
   if (buttonPressed()) {
-    if (clickPending && (now - firstClickMs) <= DOUBLE_CLICK_MS) {
-      clickPending = false;   // second press in time -> double click
-      displayToggleFlip();
-      lastButtonMs = now;
+    if (powerSaveIsSaving()) {
+      leavePowerSave();
     } else {
-      clickPending = true;    // first press -> wait for a possible second one
-      firstClickMs = now;
+      powerSaveNoteActivity();  // user is here: keep normal mode alive
+      if (clickPending && (now - firstClickMs) <= DOUBLE_CLICK_MS) {
+        clickPending = false;   // second press in time -> double click
+        displayToggleFlip();
+        lastButtonMs = now;
+      } else {
+        clickPending = true;    // first press -> wait for a possible second one
+        firstClickMs = now;
+      }
     }
   }
+
+  // 2. Power-save state machine: normal mode times out into power save, and in
+  //    power save the board only wakes once a minute to report (see powerSaveLoop).
+  powerSaveUpdate();
+  if (powerSaveIsSaving()) {
+    powerSaveLoop();
+    return;
+  }
+
+  wifiUpdate();        // cycles through WiFi APs until one connects
+  clockUpdate();       // kicks off NTP once WiFi is up
+  mqttReportUpdate();  // publishes temp/humidity JSON every 10 s
 
   // Resolve a lone press as a single click once the double-click window passes.
   if (clickPending && (now - firstClickMs) > DOUBLE_CLICK_MS) {
@@ -134,19 +225,19 @@ void loop() {
     lastButtonMs = now;
   }
 
-  // 2. Idle timeout: no press for a while -> resume auto-switching.
+  // 3. Idle timeout: no press for a while -> resume auto-switching.
   if (!autoMode && (now - lastButtonMs) >= MANUAL_TIMEOUT_MS) {
     autoMode = true;
     lastAutoSwitchMs = now;  // show the current page a full interval first
   }
 
-  // 3. Auto-switch pages on the timer.
+  // 4. Auto-switch pages on the timer.
   if (autoMode && (now - lastAutoSwitchMs) >= AUTO_SWITCH_MS) {
     nextPage();
     lastAutoSwitchMs = now;
   }
 
-  // 4. Refresh the screen periodically (updates seconds / dot animation).
+  // 5. Refresh the screen periodically (updates seconds / dot animation).
   if ((now - lastRenderMs) >= RENDER_INTERVAL_MS) {
     lastRenderMs = now;
     displayRenderPage(PAGES[currentPage]);
