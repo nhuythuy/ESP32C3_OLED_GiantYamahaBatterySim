@@ -26,9 +26,20 @@ struct DhtReading {
 
 static DHT dht(DHT_PIN, DHT_TYPE);
 
+// Set once the sensor has answered at least one read since boot. Power-save mode
+// uses this to decide whether waiting for a good sample is worth staying awake
+// for: with no sensor fitted (or its wiring broken) the wait would burn battery
+// every cycle for a reading that is never going to arrive.
+static bool dhtEverValidFlag = false;
+
 // Initialize the DHT11 sensor. Call once from setup().
 inline void dhtBegin() {
   dht.begin();
+}
+
+// True if the DHT11 has ever produced a valid reading since power-up.
+inline bool dhtEverValid() {
+  return dhtEverValidFlag;
 }
 
 // Return the latest reading. Internally throttled to the DHT11's minimum
@@ -52,6 +63,7 @@ inline DhtReading dhtRead() {
       last.valid = true;
       last.temperatureC = t;
       last.humidity = h;
+      dhtEverValidFlag = true;
     }
   }
   return last;

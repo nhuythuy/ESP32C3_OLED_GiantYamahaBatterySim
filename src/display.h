@@ -125,15 +125,22 @@ inline void displaySleep() {
   u8g2.setPowerSave(1);
 }
 
-// Wake the panel. The init sequence is re-sent (cheap, ~1 ms) so the controller
-// is in a known state even if it lost its registers while the CPU slept; the
-// saved 180-degree orientation is re-applied afterwards because initDisplay()
-// resets it.
+// Wake the panel after power-save mode.
+//
+// The whole I2C bus is rebuilt, not just the panel: light sleep resets the
+// ESP32-C3's GPIO/IO_MUX configuration (the core is built with
+// CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND), so on wake the SDA/SCL pins are no
+// longer routed to the I2C peripheral. Re-sending only the panel init sequence
+// would write into a dead bus and the screen would stay black. Wire.end() +
+// u8g2.begin() re-attaches the pins and re-initializes the SSD1306; costs ~2 ms,
+// once per wake.
 inline void displayWake() {
-  u8g2.initDisplay();
-  u8g2.setFlipMode(displayFlipped ? 1 : 0);
-  u8g2.clearDisplay();
+  Wire.end();
+  u8g2.setBusClock(400000);
+  u8g2.begin();                              // re-inits I2C pins + the panel
+  u8g2.setFlipMode(displayFlipped ? 1 : 0);  // begin() resets the orientation
   u8g2.setPowerSave(0);
+  u8g2.clearDisplay();
 }
 
 // Render one page as a complete frame (clear -> draw -> flush to the panel).

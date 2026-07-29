@@ -14,7 +14,7 @@ framework). It shows a multi-page display and publishes sensor data over MQTT:
 - **MQTT** page — publish-rate stats (last minute / last day).
 - Publishes DHT11 readings as JSON to a HiveMQ Cloud broker every 10 s.
 - **Power save** — after 1 minute without a BOOT press the display goes black and
-  the board only wakes once a minute to publish one reading (see §12).
+  the board only wakes every 5 minutes to publish one reading (see §12).
 
 ## Build / flash / monitor
 
@@ -147,18 +147,39 @@ Two modes, driven by BOOT-button activity:
 - **ACTIVE** — everything as described above. Entered at boot and on every press;
   lasts `PS_ACTIVE_MS` (1 min) after the last press.
 - **SAVING** — panel off (`displaySleep()`), no rendering, background fetch tasks
-  paused (they poll `powerSaveIsSaving()`). Every `PS_CYCLE_MS` (1 min) the board
+  paused (they poll `powerSaveIsSaving()`). Every `PS_CYCLE_MS` (5 min) the board
   wakes, brings the radio up (`wifiResume()`), reads the DHT11 and publishes one
   report (`mqttPublishReading()`), then drops the network
   (`mqttReportSuspend()` + `wifiSuspend()`) and light-sleeps out the rest of the
   cycle. `PS_WINDOW_MS` (20 s) caps the awake time when the network is down.
+  The active-mode publish rate (`MQTT_PUBLISH_MS`, 10 s) is unchanged — it only
+  applies while somebody is actually watching the display.
+- The first DHT11 read after a wake usually fails (pin config reset), so the cycle
+  retries the sensor for up to `PS_SENSOR_WAIT_MS` (6 s) before publishing rather
+  than sending nulls. The wait is skipped entirely unless `dhtEverValid()` — with
+  no sensor fitted it would otherwise keep the board awake every cycle for nothing.
 
 Rules of thumb for changes here:
 
+- ⚠️ **Light sleep resets pin configuration on the ESP32-C3** (the core is built
+  with `CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND`). Anything holding pin state must
+  be re-initialized on wake, or it silently stops working:
+  - **I2C / the OLED**: `displayWake()` does `Wire.end()` + `u8g2.begin()`. Sending
+    just the panel init sequence is *not* enough — the pins are no longer routed
+    to the I2C peripheral, so the writes go nowhere and the screen stays black
+    while the rest of the firmware happily keeps running.
+  - **BOOT button pull-up**: re-applied after every sleep chunk in `powerSaveIdle()`.
+  - **ADC attenuation**: `analogBegin()` is re-run from `leavePowerSave()`.
+  - The DHT11 driver sets its own pin mode on every read, so it needs nothing.
+- **Sleep in chunks, don't trust GPIO wake-up alone.** `powerSaveIdle()` sleeps
+  `PS_SLEEP_CHUNK_MS` (250 ms) at a time and returns to `loop()`, so the button is
+  also polled through the normal debounced path. GPIO wake-up ends a chunk
+  instantly when it works; the polling is what guarantees a press is never lost.
+  The extra wake-ups cost a few percent of the cycle energy.
 - **Light sleep, not deep sleep**: on the ESP32-C3 deep-sleep GPIO wake-up only
   works on RTC pins **GPIO0–GPIO5**, and BOOT is GPIO9 — only light sleep can be
   woken by that button. Light sleep also keeps RAM, `millis()` and the RTC time,
-  so no module needs to re-initialize after waking.
+  so page data and the NTP clock survive a wake.
 - The **radio is switched off** between reports rather than left associated (an
   association would not survive a minute of sleep); MQTT is torn down first so
   the next cycle reconnects cleanly instead of writing to a dead socket.

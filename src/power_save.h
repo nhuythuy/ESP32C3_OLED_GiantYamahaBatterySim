@@ -27,20 +27,36 @@
 // time survives) and millis(), which keeps the rest of the code unchanged.
 
 // --- Tunables ----------------------------------------------------------------
-static const unsigned long PS_ACTIVE_MS = 60000;         // normal window after a press
-static const unsigned long PS_CYCLE_MS = 60000;          // save-mode report interval
-static const unsigned long PS_WINDOW_MS = 20000;          // max awake time per report
+static const unsigned long PS_ACTIVE_MS = 60000;              // normal window after a press
+static const unsigned long PS_CYCLE_MS = 5UL * 60UL * 1000UL;  // save-mode report interval
+static const unsigned long PS_WINDOW_MS = 20000;              // max awake time per report
+
+// How long to keep retrying the DHT11 before publishing anyway. The first read
+// after a light sleep usually fails (the data pin's configuration is reset while
+// asleep) and the sensor can only be sampled every 2 s, so a couple of retries
+// are needed to get a real sample instead of publishing nulls. Bounded, so a
+// disconnected sensor cannot hold the board awake for the whole window.
+static const unsigned long PS_SENSOR_WAIT_MS = 6000;
 
 // Light sleep stops the CPU (~hundreds of uA) between reports. Set to false to
 // keep the CPU running and only blank the display -- useful when debugging, since
 // light sleep also suspends the USB-CDC serial link while the board is asleep.
 static const bool PS_USE_LIGHT_SLEEP = true;
 
+// Sleep is taken in chunks of this length rather than one long block, so the
+// BOOT button is *also* polled the normal debounced way a few times a second.
+// GPIO wake-up ends a chunk instantly when it works; the polling is the belt-and
+// -braces path, and it is what makes a press register even if the wake-up source
+// is not honoured. Each extra wake-up costs ~1 ms of CPU, so at 250 ms the whole
+// mechanism adds only a few percent to the cycle's energy.
+static const unsigned long PS_SLEEP_CHUNK_MS = 250;
+
 // --- State -------------------------------------------------------------------
 static bool psSaving = false;
 static unsigned long psLastActivityMs = 0;  // last BOOT press (or boot)
 static unsigned long psCycleStartMs = 0;    // start of the current save-mode cycle
 static bool psCycleDone = true;             // this cycle's report is handled
+static bool psSleepLogged = false;          // logged this sleep window already
 static uint8_t psWakePin = 0;               // button pin that wakes us from sleep
 
 inline bool powerSaveIsSaving() { return psSaving; }
@@ -59,8 +75,11 @@ static void powerSaveEnter() {
   psSaving = true;
   psCycleStartMs = millis();
   psCycleDone = true;
+  psSleepLogged = false;
   displaySleep();
-  Serial.println(F("PS: power save on (display off, 1 report/min)"));
+  Serial.print(F("PS: power save on (display off, 1 report every "));
+  Serial.print(PS_CYCLE_MS / 1000);
+  Serial.println(F(" s)"));
 }
 
 // Called on every BOOT press: keeps ACTIVE alive another PS_ACTIVE_MS and, when
@@ -85,6 +104,8 @@ inline void powerSaveUpdate() {
   if (psCycleDone && (now - psCycleStartMs) >= PS_CYCLE_MS) {
     psCycleStartMs = now;
     psCycleDone = false;  // time for this cycle's reading + publish
+    psSleepLogged = false;
+    Serial.println(F("PS: wake for a report"));
   }
 }
 
@@ -100,26 +121,48 @@ inline bool powerSaveWindowExpired() {
   return (millis() - psCycleStartMs) >= PS_WINDOW_MS;
 }
 
-// Sleep until the end of the current cycle. Returns true when a BOOT press ended
-// the sleep, i.e. the caller should go back to normal mode.
+// True once we have waited long enough for a good sensor reading; after this the
+// report goes out with whatever the sensor gave us (nulls if it never answered).
+inline bool powerSaveSensorWaitOver() {
+  return (millis() - psCycleStartMs) >= PS_SENSOR_WAIT_MS;
+}
+
+// Sleep one chunk of the current cycle. Call repeatedly from the loop: it returns
+// after at most PS_SLEEP_CHUNK_MS so main can poll the button as usual, and
+// returns true when a BOOT press ended the sleep (caller goes back to normal mode).
 inline bool powerSaveIdle() {
   unsigned long elapsed = millis() - psCycleStartMs;
   if (elapsed >= PS_CYCLE_MS) return false;  // cycle over; powerSaveUpdate() rolls it
   unsigned long remainMs = PS_CYCLE_MS - elapsed;
+  unsigned long chunkMs = (remainMs < PS_SLEEP_CHUNK_MS) ? remainMs : PS_SLEEP_CHUNK_MS;
 
   if (!PS_USE_LIGHT_SLEEP) {
     delay(20);  // just idle; the button is polled normally by main
     return false;
   }
 
-  // Timer wake-up ends the sleep at the next report; level-triggered GPIO
-  // wake-up ends it as soon as the (active-low) button is pressed.
-  esp_sleep_enable_timer_wakeup((uint64_t)remainMs * 1000ULL);
-  gpio_wakeup_enable((gpio_num_t)psWakePin, GPIO_INTR_LOW_LEVEL);
-  esp_sleep_enable_gpio_wakeup();
+  // Timer wake-up ends the chunk; level-triggered GPIO wake-up ends it early, as
+  // soon as the (active-low) button is pressed.
+  esp_err_t gpioErr = gpio_wakeup_enable((gpio_num_t)psWakePin, GPIO_INTR_LOW_LEVEL);
+  if (gpioErr == ESP_OK) gpioErr = esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup((uint64_t)chunkMs * 1000ULL);
 
-  Serial.flush();  // drain the log before the UART/USB stops
+  if (!psSleepLogged) {  // one line per sleep window, not per chunk
+    psSleepLogged = true;
+    Serial.print(F("PS: sleeping ~"));
+    Serial.print(remainMs / 1000);
+    Serial.print(F(" s, BOOT wakes it (gpio wakeup "));
+    Serial.print(gpioErr == ESP_OK ? F("armed)") : F("FAILED, polling only)"));
+    Serial.println();
+    Serial.flush();  // drain the log before the USB/UART stops
+  }
+
   esp_err_t err = esp_light_sleep_start();
+
+  // Light sleep resets pin configuration on the ESP32-C3, so re-apply the
+  // button's pull-up: without it the level read below (and the next wake-up)
+  // would be meaningless. Same reason displayWake() rebuilds the I2C bus.
+  pinMode(psWakePin, INPUT_PULLUP);
 
   bool byButton;
   if (err == ESP_OK) {
@@ -134,5 +177,6 @@ inline bool powerSaveIdle() {
 
   gpio_wakeup_disable((gpio_num_t)psWakePin);
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  if (byButton) Serial.println(F("PS: BOOT pressed -> waking"));
   return byButton;
 }

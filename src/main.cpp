@@ -94,10 +94,14 @@ static void buttonSyncAfterWake() {
   clickPending = false;
 }
 
-// Leave power-save mode: display back on, radio back on, and the page timers
-// rebased so the first frame after waking is shown for a full interval.
+// Leave power-save mode. Everything light sleep may have reset is re-initialized
+// here: displayWake() rebuilds the I2C bus + panel and analogBegin() re-applies
+// the ADC attenuation (the DHT11 driver re-configures its pin on every read, so
+// it needs nothing). Then the radio comes back and the page timers are rebased so
+// the first frame is drawn immediately.
 static void leavePowerSave() {
   powerSaveNoteActivity();  // also resets the idle window and wakes the panel
+  analogBegin();
   if (netSuspended) {
     wifiResume();
     netSuspended = false;
@@ -121,7 +125,18 @@ static void powerSaveLoop() {
     }
     wifiUpdate();   // reassociate after the sleep
     clockUpdate();  // starts NTP if it never ran
-    dhtRead();      // throttled internally; retries while we wait for the network
+
+    // Sample the sensor first. dhtRead() is throttled to the DHT11's 2 s minimum
+    // interval, so calling it every iteration retries it while WiFi associates --
+    // the first read after a light sleep usually fails and we do not want to
+    // publish nulls when the very next attempt would have worked. Only worth
+    // waiting for if the sensor has ever answered: with none fitted the wait
+    // would keep the board awake every cycle for nothing.
+    bool haveSample = dhtRead().valid;
+    if (!haveSample && dhtEverValid() && !powerSaveSensorWaitOver()) {
+      delay(5);
+      return;
+    }
 
     static unsigned long lastTryMs = 0;
     unsigned long now = millis();
@@ -146,10 +161,12 @@ static void powerSaveLoop() {
     wifiSuspend();
     netSuspended = true;
   }
-  if (powerSaveIdle()) {  // a BOOT press ended the sleep
+  if (powerSaveIdle()) {  // a BOOT press ended the sleep chunk
     buttonSyncAfterWake();
     leavePowerSave();
+    return;
   }
+  delay(2);  // yield between sleep chunks so the idle/background tasks can run
 }
 
 void setup() {
