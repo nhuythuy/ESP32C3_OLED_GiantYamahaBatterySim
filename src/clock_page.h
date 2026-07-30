@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <time.h>
+#include <sys/time.h>  // gettimeofday(), for the millisecond field of an ISO stamp
 
 #include "display.h"
 
@@ -25,6 +26,30 @@ inline void clockUpdate() {
     Serial.print(F("WiFi connected, IP: "));
     Serial.println(WiFi.localIP());
   }
+}
+
+// Current time as an ISO-8601 UTC stamp with milliseconds, e.g.
+// "2026-07-28T08:46:32.508Z" -- the "ts" field of the MQTT payload.
+//
+// UTC, not local time: the trailing "Z" says so, and it keeps the stamp
+// unambiguous across the CET/CEST switch. Returns false until NTP has actually set
+// the clock, so the caller can publish null instead of a 1970 timestamp.
+//
+// `out` needs 32 bytes: the stamp is 24, but the compiler cannot bound strftime's
+// output and warns about truncation with anything tighter.
+inline bool clockIso8601Utc(char *out, size_t n) {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+
+  struct tm t;
+  gmtime_r(&tv.tv_sec, &t);
+  if (t.tm_year <= (2016 - 1900)) return false;  // clock not set yet
+
+  char secs[24];
+  strftime(secs, sizeof(secs), "%Y-%m-%dT%H:%M:%S", &t);
+  unsigned ms = (unsigned)((tv.tv_usec / 1000) % 1000);  // % 1000: always 3 digits
+  snprintf(out, n, "%s.%03uZ", secs, ms);
+  return true;
 }
 
 // Page: NTP clock (date / big HH:MM / seconds). Before time syncs it shows the

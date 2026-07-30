@@ -6,7 +6,8 @@
 
 #include "dht_sensor.h"
 #include "mqtt_page.h"
-#include "secrets.h"  // MQTT_HOST, MQTT_USER, MQTT_PASS (git-ignored)
+#include "clock_page.h"  // clockIso8601Utc() for the payload's "ts"
+#include "secrets.h"     // MQTT_HOST, MQTT_USER, MQTT_PASS (git-ignored)
 
 // Reports the DHT11 temperature/humidity as JSON to a HiveMQ Cloud broker every
 // MQTT_PUBLISH_MS. Kept separate from the sensor/display code.
@@ -53,15 +54,23 @@ static bool mqttEnsureConnected() {
 inline bool mqttPublishReading() {
   if (!mqttEnsureConnected()) return false;  // offline; caller retries later
 
+  // Payload shape: {"ts":"<ISO-8601 UTC>","fs":{<fields>}} -- "ts" is the NTP
+  // timestamp, "fs" holds the data fields. Both "ts" and the individual fields
+  // are published as JSON null when unavailable (clock not synced yet, sensor not
+  // answering), so a consumer can tell "no value" from a real one.
+  char iso[32], ts[36];  // 32 keeps the compiler's truncation check happy
+  if (clockIso8601Utc(iso, sizeof(iso))) snprintf(ts, sizeof(ts), "\"%s\"", iso);
+  else snprintf(ts, sizeof(ts), "null");
+
   DhtReading r = dhtRead();
-  char payload[64];
+  char payload[128];
   if (r.valid) {
     snprintf(payload, sizeof(payload),
-             "{\"temperature\":%.1f,\"humidity\":%.0f}",
-             r.temperatureC, r.humidity);
+             "{\"ts\":%s,\"fs\":{\"temperature\":%.1f,\"humidity\":%.0f}}",
+             ts, r.temperatureC, r.humidity);
   } else {
     snprintf(payload, sizeof(payload),
-             "{\"temperature\":null,\"humidity\":null}");
+             "{\"ts\":%s,\"fs\":{\"temperature\":null,\"humidity\":null}}", ts);
   }
 
   bool ok = mqttClient.publish(MQTT_TOPIC, payload, true);

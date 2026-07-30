@@ -151,6 +151,17 @@ external divider; never exceed ~3.3 V on a pin.
 - HiveMQ Cloud requires **TLS (port 8883)** and **username/password** auth
   (no anonymous). Uses `WiFiClientSecure` + `PubSubClient`, publishing JSON
   every 10 s to topic `Node1/Location1`.
+- **Payload shape** — `ts` is the NTP timestamp (ISO-8601 **UTC**, milliseconds,
+  from `clockIso8601Utc()`), `fs` holds the data fields. The sibling
+  `ESP8266_LivingRoom` node uses the same envelope on `Node2/Location1`, so keep
+  them in step:
+
+  ```json
+  {"ts":"2026-07-28T08:46:32.508Z","fs":{"temperature":23.4,"humidity":45}}
+  ```
+
+  Anything unavailable is JSON `null`, never a sentinel value: `ts` until NTP has
+  set the clock, a field when its sensor did not answer.
 - `setInsecure()` (skip cert validation) is used for the demo; pin HiveMQ's CA
   with `setCACert(...)` for production.
 
