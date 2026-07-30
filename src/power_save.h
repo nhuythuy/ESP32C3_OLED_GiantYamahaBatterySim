@@ -52,6 +52,29 @@ static const bool PS_USE_LIGHT_SLEEP = true;
 // full light sleep runs as usual. Set to false to always light-sleep.
 static const bool PS_SKIP_SLEEP_ON_USB = true;
 
+// ⚠️ DO NOT try to keep the WiFi association alive through light sleep so that the
+// broker can push a command down and wake the board. It was tried on this board and
+// it does not work:
+//
+//   esp_sleep_enable_wifi_wakeup() exists, is declared in esp_sleep.h, links
+//   against libesp_hw_support.a and returns ESP_OK -- so it all looks right. But
+//   with plain manual esp_light_sleep_start() the radio is not kept clocked, the
+//   association is silently lost in the first sleep, and no inbound message ever
+//   arrives. Measured: the node published nothing at all for 5.5 minutes after
+//   entering save mode, when it should report every 5 -- it never noticed it had
+//   fallen off the AP, because staying associated meant skipping wifiSuspend(), so
+//   nothing ever called wifiResume() to put it back either.
+//
+// Maintaining a connection across light sleep needs ESP-IDF's *automatic* light
+// sleep (esp_pm_configure() with light_sleep_enable), which requires
+// CONFIG_PM_ENABLE and CONFIG_FREERTOS_USE_TICKLESS_IDLE. Neither is set in the
+// Arduino core's prebuilt sdkconfig, so it is out of reach here without rebuilding
+// the core.
+//
+// What does work, and costs nothing, is a **retained** command: subscribing
+// delivers it immediately, so it is picked up at the next wake -- within
+// PS_CYCLE_MS. See MQTT_CONTROL_TOPIC in mqtt_report.h.
+
 // Sleep is taken in chunks of this length rather than one long block, so the
 // BOOT button is *also* polled the normal debounced way a few times a second.
 // GPIO wake-up ends a chunk instantly when it works; the polling is the belt-and

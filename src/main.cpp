@@ -85,6 +85,12 @@ static unsigned long firstClickMs = 0;
 // Power-save bookkeeping: true while the radio is off between reports.
 static bool netSuspended = false;
 
+// How long to keep the broker connection up after a power-save report, so a
+// retained command on MQTT_CONTROL_TOPIC has time to arrive and be dispatched
+// before the radio goes down again. 0.5 s per 5 min cycle is ~0.2 % of the budget.
+static const unsigned long PS_CONTROL_GRACE_MS = 500;
+static unsigned long psReportDoneMs = 0;
+
 static void nextPage() {
   currentPage = (currentPage + 1) % PAGE_COUNT;
 }
@@ -154,6 +160,21 @@ static void leavePowerSave() {
   lastRenderMs = now - RENDER_INTERVAL_MS;  // draw immediately
 }
 
+// Act on a command received on MQTT_CONTROL_TOPIC. Any payload counts as somebody
+// asking for the node's attention, so it behaves exactly like a button press: the
+// display comes back and normal mode runs for another PS_ACTIVE_MS.
+//
+// The payload text is not interpreted yet -- this is the hook for remote commands.
+static void handleControlMessage() {
+  char cmd[64];
+  if (!mqttTakeControlMessage(cmd, sizeof(cmd))) return;
+  Serial.print(F("CTRL: command \""));
+  Serial.print(cmd);
+  Serial.println(F("\" -> normal mode"));
+  if (powerSaveIsSaving()) leavePowerSave();
+  else powerSaveNoteActivity();
+}
+
 // One iteration of the power-save loop, called from loop() instead of the normal
 // work while saving. Two halves of a PS_CYCLE_MS cycle:
 //   1. Awake: get online, take a fresh DHT11 sample, publish one MQTT report.
@@ -188,6 +209,7 @@ static void powerSaveLoop() {
       published = mqttPublishReading();
     }
     if (published) {
+      psReportDoneMs = millis();
       powerSaveWorkDone();
     } else if (powerSaveWindowExpired()) {
       Serial.println(F("PS: no report this cycle (offline)"));
@@ -198,7 +220,17 @@ static void powerSaveLoop() {
   }
 
   // Reported already -> shut the network down and sleep out the rest of the cycle.
+  // A command on the control topic gets a moment to arrive first: subscribing
+  // delivers a retained one, but it lands a few milliseconds after the publish, so
+  // dropping the radio immediately would miss it every time.
   if (!netSuspended) {
+    mqttReportPoll();
+    handleControlMessage();
+    if (!powerSaveIsSaving()) return;  // a command took us back to normal mode
+    if ((millis() - psReportDoneMs) < PS_CONTROL_GRACE_MS) {
+      delay(5);
+      return;
+    }
     mqttReportSuspend();
     wifiSuspend();
     netSuspended = true;
@@ -286,6 +318,7 @@ void loop() {
   wifiUpdate();        // cycles through WiFi APs until one connects
   clockUpdate();       // kicks off NTP once WiFi is up
   mqttReportUpdate();  // publishes temp/humidity JSON every 10 s
+  handleControlMessage();  // acts on anything that arrived on the control topic
 
   // Resolve a lone press as a single click once the double-click window passes.
   if (clickPending && (now - firstClickMs) > DOUBLE_CLICK_MS) {
