@@ -12,6 +12,7 @@
 #include "weather_page.h"
 #include "about_page.h"
 #include "power_save.h"
+#include "status_led.h"
 
 // Buttons. Both are active low: pressed pulls the line to GND, so we enable the
 // internal pull-up and treat LOW as "pressed". They are interchangeable -- either
@@ -202,7 +203,10 @@ static void powerSaveLoop() {
     wifiSuspend();
     netSuspended = true;
   }
-  if (powerSaveIdle()) {  // a BOOT press ended the sleep chunk
+  // Cap the sleep at the LED's next transition so its 50 ms wink is not stretched.
+  bool wokenByButton = powerSaveIdle(statusLedMsToNextChange());
+  statusLedResume();  // light sleep can reset the pin; re-assert it every chunk
+  if (wokenByButton) {
     buttonSyncAfterWake();
     leavePowerSave();
     return;
@@ -216,6 +220,7 @@ void setup() {
   Serial.println(F("\n--- NTP Clock + DHT11 on 0.42\" OLED ---"));
 
   displayBegin();
+  statusLedBegin();
   for (size_t i = 0; i < BTN_COUNT; i++) {
     pinMode(BTN_PINS[i], INPUT_PULLUP);  // idles high, so an unwired pin is inert
     btnLastRaw[i] = btnStable[i] = HIGH;
@@ -263,7 +268,14 @@ void loop() {
     }
   }
 
-  // 2. Power-save state machine: normal mode times out into power save, and in
+  // 2. Heartbeat LED: an even 1 Hz blink in normal mode, a 50 ms wink per second
+  //    in power save. Updated before the power-save branch below so it keeps
+  //    beating between sleep chunks, which is the only place it can be serviced
+  //    while the board is asleep.
+  statusLedSetSaving(powerSaveIsSaving());
+  statusLedUpdate();
+
+  // 3. Power-save state machine: normal mode times out into power save, and in
   //    power save the board only wakes once a minute to report (see powerSaveLoop).
   powerSaveUpdate();
   if (powerSaveIsSaving()) {
@@ -286,19 +298,19 @@ void loop() {
     lastButtonMs = now;
   }
 
-  // 3. Idle timeout: no press for a while -> resume auto-switching.
+  // 4. Idle timeout: no press for a while -> resume auto-switching.
   if (!autoMode && (now - lastButtonMs) >= MANUAL_TIMEOUT_MS) {
     autoMode = true;
     lastAutoSwitchMs = now;  // show the current page a full interval first
   }
 
-  // 4. Auto-switch pages on the timer.
+  // 5. Auto-switch pages on the timer.
   if (autoMode && (now - lastAutoSwitchMs) >= AUTO_SWITCH_MS) {
     nextPage();
     lastAutoSwitchMs = now;
   }
 
-  // 5. Refresh the screen periodically (updates seconds / dot animation).
+  // 6. Refresh the screen periodically (updates seconds / dot animation).
   if ((now - lastRenderMs) >= RENDER_INTERVAL_MS) {
     lastRenderMs = now;
     displayRenderPage(PAGES[currentPage]);

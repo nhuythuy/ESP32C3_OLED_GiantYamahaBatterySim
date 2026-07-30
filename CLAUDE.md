@@ -49,6 +49,7 @@ its data and its rendering**. Current modules:
 | `weather_page.h` | Sunrise/sunset + next rain/snow (or sky), fetched in a background task. |
 | `about_page.h` | Connected WiFi SSID + IP address. |
 | `power_save.h` | Normal/power-save mode machine: idle timeout, panel off, CPU light sleep, BOOT-button wake-up. |
+| `status_led.h` | Onboard LED heartbeat: 1 Hz even blink normally, 1 Hz 5 % wink in power save. |
 
 ### 2. Header-only, single translation unit
 
@@ -99,6 +100,23 @@ The toolchain is `-std=gnu++11` (no C++17 `inline` variables), so:
 - A blocking network fetch (e.g. the exchange-rate HTTPS GET) runs in a
   background FreeRTOS task, never in `loop()`; the page renders cached values.
 
+### 6b. The onboard LED says which mode we are in
+
+`status_led.h` blinks GPIO8 at 1 Hz in both modes, and the **duty cycle** carries the
+information: 50 % while running normally, a 50 ms wink (5 %) while power saving —
+the only sign of life once the panel is dark.
+
+The LED is **active low**. Worth remembering how that bit was found: a 50/50 blink
+looks identical whichever way round the polarity is, so the even blink in normal mode
+hid the inversion completely, and it only surfaced when the asymmetric 5 % wink came
+out as 95 %. Test LED polarity with an asymmetric pattern, never a symmetric one.
+
+The wink needs the CPU awake for its 50 ms, so `powerSaveIdle(maxChunkMs)` takes a
+cap and `main` passes `statusLedMsToNextChange()`; the CPU then wakes exactly on
+each transition instead of stretching the pulse to a whole 250 ms chunk. Anything
+else that needs sub-chunk timing during power save should use the same cap rather
+than shortening `PS_SLEEP_CHUNK_MS` for everyone.
+
 ### 7. Blinking = the monochrome "alarm" cue
 
 Error / not-connected states blink at ~1 Hz via `(millis() / 500) % 2`.
@@ -119,12 +137,19 @@ shows `Min: 0 / Day: 0` when the broker is disconnected.
 | Pin | Use |
 |-----|-----|
 | GPIO5 / GPIO6 | OLED I2C SDA / SCL |
+| GPIO8 | Onboard LED — a plain LED, **active low** (not a WS2812) |
 | GPIO9 | BOOT button |
 | GPIO3 | Second button (optional, external: pin → button → GND; `USE_WAKE_BTN`) |
 | GPIO4 | DHT11 data |
 | GPIO0 / GPIO1 | Analog inputs A0 / A1 (ADC1_CH0 / CH1) |
 
-- Avoid strapping pins **GPIO2 / GPIO8 / GPIO9** for new peripherals.
+- Avoid strapping pins **GPIO2 / GPIO8 / GPIO9** for new peripherals. GPIO8 already
+  hosts the onboard LED; it only matters as a strapping pin at reset, and an LED to
+  ground does not hold it low.
+- The onboard LED is **not** a WS2812, despite what the board profile's variant
+  header (`PIN_NEOPIXEL 2`) suggests — that belongs to the Adafruit QT Py this
+  project borrows its board definition from. Driving GPIO8 with an RMT pulse train
+  leaves the pin idling high, so the LED just sits on; use `digitalWrite`.
 - Only **ADC1 (GPIO0–GPIO4)** works while WiFi is on — ADC2 is claimed by the radio.
 - **GPIO0–GPIO5 are the only deep-sleep-capable wake pins** on the C3. GPIO3 is
   reserved for the second button precisely for that: it is the only one of those

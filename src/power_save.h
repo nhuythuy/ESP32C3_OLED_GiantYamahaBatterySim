@@ -163,11 +163,19 @@ inline bool powerSaveSensorWaitOver() {
 // Sleep one chunk of the current cycle. Call repeatedly from the loop: it returns
 // after at most PS_SLEEP_CHUNK_MS so main can poll the button as usual, and
 // returns true when a BOOT press ended the sleep (caller goes back to normal mode).
-inline bool powerSaveIdle() {
+//
+// maxChunkMs shortens the chunk when something must happen sooner -- main passes
+// the time until the status LED's next transition, so the 50 ms wink is 50 ms long
+// instead of being stretched to a whole chunk. Pass PS_SLEEP_CHUNK_MS for "no
+// constraint".
+inline bool powerSaveIdle(unsigned long maxChunkMs) {
   unsigned long elapsed = millis() - psCycleStartMs;
   if (elapsed >= PS_CYCLE_MS) return false;  // cycle over; powerSaveUpdate() rolls it
   unsigned long remainMs = PS_CYCLE_MS - elapsed;
+
   unsigned long chunkMs = (remainMs < PS_SLEEP_CHUNK_MS) ? remainMs : PS_SLEEP_CHUNK_MS;
+  if (maxChunkMs < chunkMs) chunkMs = maxChunkMs;
+  if (chunkMs < 5) chunkMs = 5;  // never ask the hardware for a ~0 ms sleep
 
   if (!PS_USE_LIGHT_SLEEP) {
     delay(20);  // just idle; the buttons are polled normally by main
