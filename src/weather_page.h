@@ -248,9 +248,12 @@ inline void renderWeatherPage() {
   //    Only digits and a minus are drawn in the big font, so the font's nominal
   //    4 px descent never appears and the ink stops on the baseline.
   //
-  //    The unit keeps its own small font on the same baseline rather than being
-  //    part of the big string: "degC" is inferable from context, so spending the
-  //    width on the digits makes the number readable from further away.
+  //    The unit keeps its own small font rather than being part of the big string:
+  //    "degC" is inferable from context, so spending the width on the digits makes
+  //    the number readable from further away. It is set as a superscript -- its
+  //    top aligned with the top of the digits, not their baseline -- which reads
+  //    as a unit attached to the number instead of a third, smaller character on
+  //    the line.
   char num[8];
   if (isnan(weatherTempC)) snprintf(num, sizeof(num), "--");
   else snprintf(num, sizeof(num), "%d", (int)lroundf(weatherTempC));
@@ -258,15 +261,23 @@ inline void renderWeatherPage() {
 
   u8g2.setFont(WX_TEMP_FONT);
   int wNum = u8g2.getStrWidth(num);
+  int numAscent = u8g2.getAscent();  // digits reach this far above the baseline
   u8g2.setFont(u8g2_font_5x7_tf);
   int wUnit = u8g2.getStrWidth(WX_UNIT);
+  int unitAscent = u8g2.getAscent();
+
+  // Top-align the unit with the digits: both fonts measure upwards from their own
+  // baseline, so putting the small font's baseline this far down lines up the two
+  // tops. Derived from the metrics rather than hard-coded, so changing
+  // WX_TEMP_FONT keeps the alignment.
+  int unitBaseline = WX_TEMP_BASELINE - numAscent + unitAscent;
 
   int x = (72 - (wNum + wUnit)) / 2;  // centre the number+unit pair as a whole
   if (x < 0) x = 0;
   u8g2.setFont(WX_TEMP_FONT);
   u8g2.drawStr(x, WX_TEMP_BASELINE, num);
   u8g2.setFont(u8g2_font_5x7_tf);
-  u8g2.drawStr(x + wNum, WX_TEMP_BASELINE, WX_UNIT);
+  u8g2.drawStr(x + wNum, unitBaseline, WX_UNIT);
 
   // 3. Next sunrise & next sunset on one compact line, earliest first. Decided
   //    live from the clock so it flips as we cross today's sunrise/sunset.
