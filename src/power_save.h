@@ -28,7 +28,7 @@
 
 // --- Tunables ----------------------------------------------------------------
 static const unsigned long PS_ACTIVE_MS = 60000;              // normal window after a press
-static const unsigned long PS_CYCLE_MS = 5UL * 60UL * 1000UL;  // save-mode report interval
+static const unsigned long PS_CYCLE_MS = 30000;               // save-mode report interval
 static const unsigned long PS_WINDOW_MS = 20000;              // max awake time per report
 
 // How long to keep retrying the DHT11 before publishing anyway. The first read

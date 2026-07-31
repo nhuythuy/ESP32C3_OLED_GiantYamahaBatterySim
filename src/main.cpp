@@ -11,6 +11,7 @@
 #include "exchange_page.h"
 #include "weather_page.h"
 #include "about_page.h"
+#include "cam_power.h"
 #include "power_save.h"
 #include "status_led.h"
 
@@ -164,13 +165,22 @@ static void leavePowerSave() {
 // asking for the node's attention, so it behaves exactly like a button press: the
 // display comes back and normal mode runs for another PS_ACTIVE_MS.
 //
-// The payload text is not interpreted yet -- this is the hook for remote commands.
+// Only one command is pending at a time: mqttOnMessage() keeps a single slot, so if
+// two arrive between calls the later one wins. For a state-setting command like
+// {"PowerCam":1} that is the right answer anyway -- the final value is what the
+// camera should end up at -- but it does mean a rapid burst produces one LED alert
+// rather than one per message.
 static void handleControlMessage() {
   char cmd[64];
   if (!mqttTakeControlMessage(cmd, sizeof(cmd))) return;
   Serial.print(F("CTRL: command \""));
   Serial.print(cmd);
   Serial.println(F("\" -> normal mode + LED alert"));
+
+  // Offer the payload to each command handler in turn; every module recognises its
+  // own key, so adding a command means adding a module, not editing a parser here.
+  camPowerHandleCommand(cmd);
+
   if (powerSaveIsSaving()) leavePowerSave();
   else powerSaveNoteActivity();
   // Flash fast for 5 s so the message is visible on the board itself, not just in
@@ -241,7 +251,11 @@ static void powerSaveLoop() {
   }
   // Cap the sleep at the LED's next transition so its 50 ms wink is not stretched.
   bool wokenByButton = powerSaveIdle(statusLedMsToNextChange());
-  statusLedResume();  // light sleep can reset the pin; re-assert it every chunk
+  // Light sleep resets pin configuration on this chip, so every pin we hold has to
+  // be re-asserted after each chunk -- the LED, and the camera output, which would
+  // otherwise switch itself off as soon as the board started power saving.
+  statusLedResume();
+  camPowerResume();
   if (wokenByButton) {
     buttonSyncAfterWake();
     leavePowerSave();
@@ -257,6 +271,7 @@ void setup() {
 
   displayBegin();
   statusLedBegin();
+  camPowerBegin();  // parks the camera output off before anything can command it
   for (size_t i = 0; i < BTN_COUNT; i++) {
     pinMode(BTN_PINS[i], INPUT_PULLUP);  // idles high, so an unwired pin is inert
     btnLastRaw[i] = btnStable[i] = HIGH;

@@ -50,6 +50,7 @@ its data and its rendering**. Current modules:
 | `about_page.h` | Connected WiFi SSID + IP address. |
 | `power_save.h` | Normal/power-save mode machine: idle timeout, panel off, CPU light sleep, BOOT-button wake-up. |
 | `status_led.h` | Onboard LED heartbeat: 1 Hz even blink normally, 1 Hz 5 % wink in power save. |
+| `cam_power.h` | Camera power output on GPIO7, switched by the `{"PowerCam":0/1}` MQTT command. |
 
 ### 2. Header-only, single translation unit
 
@@ -157,6 +158,7 @@ shows `Min: 0 / Day: 0` when the broker is disconnected.
 | GPIO9 | BOOT button |
 | GPIO3 | Second button (optional, external: pin → button → GND; `USE_WAKE_BTN`) |
 | GPIO4 | DHT11 data |
+| GPIO7 | Camera power output (`cam_power.h`), **active high** by default |
 | GPIO0 / GPIO1 | Analog inputs A0 / A1 (ADC1_CH0 / CH1) |
 
 - Avoid strapping pins **GPIO2 / GPIO8 / GPIO9** for new peripherals. GPIO8 already
@@ -166,6 +168,14 @@ shows `Min: 0 / Day: 0` when the broker is disconnected.
   header (`PIN_NEOPIXEL 2`) suggests — that belongs to the Adafruit QT Py this
   project borrows its board definition from. Driving GPIO8 with an RMT pulse train
   leaves the pin idling high, so the LED just sits on; use `digitalWrite`.
+- **GPIO7 and GPIO10 are the only free pins left.** The variant header claims them as
+  the default SPI MOSI/SCK, but no SPI peripheral exists here, so they are the pins to
+  reach for. GPIO7 is now the camera output; GPIO10 is the last spare. Prefer these
+  over GPIO0–GPIO5 for plain outputs — those are the only deep-sleep-capable wake
+  pins and should be kept for inputs.
+- An output pin **floats between reset and its `xxxBegin()`** (~200 ms). If it
+  switches anything that matters, fit an external pull resistor holding the load off
+  during that window rather than trusting the boot state.
 - Only **ADC1 (GPIO0–GPIO4)** works while WiFi is on — ADC2 is claimed by the radio.
 - **GPIO0–GPIO5 are the only deep-sleep-capable wake pins** on the C3. GPIO3 is
   reserved for the second button precisely for that: it is the only one of those
@@ -198,7 +208,7 @@ external divider; never exceed ~3.3 V on a pin.
   them in step:
 
   ```json
-  {"ts":"2026-07-28T08:46:32.508Z","fs":{"temperature":23.4,"humidity":45}}
+  {"ts":"2026-07-28T08:46:32.508Z","fs":{"temperature":23.4,"humidity":45,"powercam":0}}
   ```
 
   Anything unavailable is JSON `null`, never a sentinel value: `ts` until NTP has
@@ -207,8 +217,19 @@ external divider; never exceed ~3.3 V on a pin.
   with `setCACert(...)` for production.
 - **Inbound commands** arrive on `Node1/Control1` (`MQTT_CONTROL_TOPIC`), subscribed
   on every connect. Any payload brings the board out of power save — same effect as a
-  button press — and fires the LED's 5 s alert burst (§6b). The payload text is not
-  interpreted yet; `handleControlMessage()` in `main.cpp` is the hook.
+  button press — and fires the LED's 5 s alert burst (§6b).
+- **Commands understood:** `{"PowerCam": 0|1}` switches the camera output (`1`/`true`
+  /`"1"` all work). `handleControlMessage()` in `main.cpp` offers the payload to each
+  module in turn, and a module recognises its own key — so **adding a command means
+  adding a module, not editing a parser**. The matcher is a deliberately tiny field
+  finder, not a JSON parser; reach for ArduinoJson if commands outgrow it.
+- Every commanded output is **published back in the report** (`powercam`), because
+  the board is asleep most of the time and the next report is the only feedback
+  there is. Confirm a command there rather than trusting the 5 s LED burst, which is
+  easy to miss.
+- Only **one command is pending at a time** — `mqttOnMessage()` keeps a single slot,
+  so if two arrive between `loop()` calls the later one wins. For state-setting
+  commands that is the right answer; it does mean a rapid burst yields one LED alert.
 - ⚠️ **A command cannot be pushed to a sleeping board**, and the code deliberately
   does not pretend otherwise. Power save switches the radio off, so use a **retained**
   message: the broker delivers it the moment we resubscribe, so it is picked up at the

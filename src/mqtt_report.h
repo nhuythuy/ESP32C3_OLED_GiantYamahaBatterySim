@@ -6,6 +6,7 @@
 
 #include "dht_sensor.h"
 #include "mqtt_page.h"
+#include "cam_power.h"   // camPowerIsOn() for the payload's "powercam"
 #include "clock_page.h"  // clockIso8601Utc() for the payload's "ts"
 #include "secrets.h"     // MQTT_HOST, MQTT_USER, MQTT_PASS (git-ignored)
 
@@ -119,15 +120,22 @@ inline bool mqttPublishReading() {
   else snprintf(ts, sizeof(ts), "null");
 
   DhtReading r = dhtRead();
-  char payload[128];
+  char temp[12], hum[12];
   if (r.valid) {
-    snprintf(payload, sizeof(payload),
-             "{\"ts\":%s,\"fs\":{\"temperature\":%.1f,\"humidity\":%.0f}}",
-             ts, r.temperatureC, r.humidity);
+    snprintf(temp, sizeof(temp), "%.1f", r.temperatureC);
+    snprintf(hum, sizeof(hum), "%.0f", r.humidity);
   } else {
-    snprintf(payload, sizeof(payload),
-             "{\"ts\":%s,\"fs\":{\"temperature\":null,\"humidity\":null}}", ts);
+    snprintf(temp, sizeof(temp), "null");
+    snprintf(hum, sizeof(hum), "null");
   }
+
+  // "powercam" reports back what the camera output is actually set to. It is here so
+  // a command can be *confirmed* rather than assumed: the LED alert lasts 5 s and is
+  // easy to miss, but the next report always carries the resulting state.
+  char payload[160];
+  snprintf(payload, sizeof(payload),
+           "{\"ts\":%s,\"fs\":{\"temperature\":%s,\"humidity\":%s,\"powercam\":%d}}",
+           ts, temp, hum, camPowerIsOn() ? 1 : 0);
 
   bool ok = mqttClient.publish(MQTT_TOPIC, payload, true);
   if (ok) mqttStatsRecordPublish();  // feeds the MQTT stats page
