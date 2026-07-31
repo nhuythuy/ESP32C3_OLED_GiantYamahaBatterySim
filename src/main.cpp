@@ -58,11 +58,11 @@ static const unsigned long DOUBLE_CLICK_MS = 350;     // max gap for a double cl
 // BOOT button and the idle timeout then handle the new page automatically.
 static const PageRenderFn PAGES[] = {
   renderClockPage,
+  renderWeatherPage,
   renderDhtPage,
   renderAnalogPage,
   renderMqttPage,
   renderExchangePage,
-  renderWeatherPage,
   renderAboutPage,
 };
 static const size_t PAGE_COUNT = sizeof(PAGES) / sizeof(PAGES[0]);
