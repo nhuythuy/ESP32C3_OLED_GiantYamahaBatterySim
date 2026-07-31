@@ -170,9 +170,13 @@ static void handleControlMessage() {
   if (!mqttTakeControlMessage(cmd, sizeof(cmd))) return;
   Serial.print(F("CTRL: command \""));
   Serial.print(cmd);
-  Serial.println(F("\" -> normal mode"));
+  Serial.println(F("\" -> normal mode + LED alert"));
   if (powerSaveIsSaving()) leavePowerSave();
   else powerSaveNoteActivity();
+  // Flash fast for 5 s so the message is visible on the board itself, not just in
+  // the log -- called last, because leavePowerSave() rebases the display timers and
+  // this rebases the LED's.
+  statusLedAlert();
 }
 
 // One iteration of the power-save loop, called from loop() instead of the normal

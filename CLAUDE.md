@@ -106,6 +106,22 @@ The toolchain is `-std=gnu++11` (no C++17 `inline` variables), so:
 information: 50 % while running normally, a 50 ms wink (5 %) while power saving —
 the only sign of life once the panel is dark.
 
+On top of that there is one **alert burst**: an even 2 Hz blink (250/250 ms) for 5 s,
+i.e. exactly ten flashes, started by `statusLedAlert()` when a command arrives on the
+MQTT control topic. It overrides whichever pattern the mode would use and then hands
+the LED straight back, so it reads as an *event* against the steady heartbeat rather
+than as a mode change. Two details that are deliberate, both measured on the board:
+
+- The burst **rebases the cycle and lights the LED at once**, so it never opens on a
+  stunted flash. The cost is that a command landing while the heartbeat is already
+  lit merges into it and the first flash runs long (~690 ms) — responding instantly
+  is worth more than a tidy first edge.
+- Expiry **also rebases the cycle**, or the leftover fraction of the interrupted 1 Hz
+  cycle comes out as a stray blip (measured: 38 ms) on the tail of the burst.
+
+Anything else that wants to signal an event on this LED should follow the same shape
+— a bounded override with its own period/duty — rather than adding another mode.
+
 The LED is **active low**. Worth remembering how that bit was found: a 50/50 blink
 looks identical whichever way round the polarity is, so the even blink in normal mode
 hid the inversion completely, and it only surfaced when the asymmetric 5 % wink came
@@ -189,6 +205,29 @@ external divider; never exceed ~3.3 V on a pin.
   set the clock, a field when its sensor did not answer.
 - `setInsecure()` (skip cert validation) is used for the demo; pin HiveMQ's CA
   with `setCACert(...)` for production.
+- **Inbound commands** arrive on `Node1/Control1` (`MQTT_CONTROL_TOPIC`), subscribed
+  on every connect. Any payload brings the board out of power save — same effect as a
+  button press — and fires the LED's 5 s alert burst (§6b). The payload text is not
+  interpreted yet; `handleControlMessage()` in `main.cpp` is the hook.
+- ⚠️ **A command cannot be pushed to a sleeping board**, and the code deliberately
+  does not pretend otherwise. Power save switches the radio off, so use a **retained**
+  message: the broker delivers it the moment we resubscribe, so it is picked up at the
+  next wake (within `PS_CYCLE_MS`, or sooner on a button press).
+
+  ```bash
+  mosquitto_pub -t Node1/Control1 -m "..." --retain
+  mosquitto_pub -t Node1/Control1 -n --retain    # clear it afterwards
+  ```
+
+  Non-retained only lands if the board happens to be awake — the default clean
+  session means the broker queues nothing for an offline client. **Always clear the
+  retained payload afterwards**, or the same command replays on every reconnect and
+  the node never settles into power save. `PS_CONTROL_GRACE_MS` in `main.cpp` holds
+  the connection open 0.5 s after a report so the retained message has time to
+  arrive: measured, it lands ~80 ms *after* the publish, so dropping the radio
+  immediately would miss it every time.
+- Why there is no true wake-on-MQTT: see the warning block in `power_save.h`. It was
+  implemented and tested, and it does not work on this chip.
 
 ### 12. Power save (`power_save.h`)
 
