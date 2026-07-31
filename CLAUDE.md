@@ -91,6 +91,18 @@ The toolchain is `-std=gnu++11` (no C++17 `inline` variables), so:
   `u8g2_font_logisoso16_tn`. Keep labels ≲12 chars so they fit 72 px.
 - Use `drawCentered()` for centering. `main` renders via `displayRenderPage()`
   and never touches `u8g2` directly.
+- A page may break the layout above when one value is the point of the page — the
+  weather page gives its temperature `logisoso16` and pushes the sun line to
+  baseline 40. Keep **at least two blank rows** between lines when you do: on a
+  40-row panel a single blank row does not read as a gap, and the lines visibly
+  run together.
+- ⚠️ **Verify a layout by dumping the frame buffer, not by trusting font metrics.**
+  `u8g2.getAscent()` reports the nominal ascent and misses per-glyph overshoot —
+  logisoso18's `3` puts a pixel a row *below* the baseline, which is what made an
+  18 px temperature collide with the line beneath it. Render into the buffer and
+  print `getBufferPtr()` as ASCII (one line per row) to see exactly which rows are
+  inked; it costs one throwaway block in `setup()` and settles the question
+  without looking at the panel.
 
 ### 6. Non-blocking main loop
 

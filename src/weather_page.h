@@ -44,6 +44,21 @@ static const int WEATHER_CLOUDY_PCT = 50;   // >= this cloud cover -> "Cloudy"
 
 enum WeatherKind { WX_NONE = 0, WX_RAIN, WX_SNOW, WX_SUNNY, WX_CLOUDY };
 
+// Temperature line geometry -- see the layout budget in renderWeatherPage().
+// The digits-only _tn variant is enough: it carries the minus sign a Norwegian
+// winter needs (verified by rendering "-30" into the buffer), and the degree sign
+// it lacks is drawn in 5x7 alongside.
+#define WX_TEMP_FONT u8g2_font_logisoso16_tn
+static const int WX_TEMP_BASELINE = 31;
+
+// The sun line sits lower than the other pages' second value line, which is what
+// buys the temperature its extra height *and* a readable gap above it. A 5x7
+// glyph draws entirely above its baseline (rows y-6..y-1), so a baseline of 40 on
+// a 0..39 panel puts the ink on rows 34..39 -- the bottom row is used, nothing is
+// clipped. This only holds because the string is digits, 'R', 'S', ':' and '-',
+// none of which descend; a descender here would be cut off.
+static const int WX_SUN_BASELINE = 40;
+
 // Shared with render. Written by the background task; scalars only (atomic on
 // this 32-bit core), and weatherValid is set last so the reader never sees a
 // half-updated set. Once valid, last-known values persist even if a refresh fails.
@@ -208,12 +223,50 @@ inline void renderWeatherPage() {
   }
   drawTitleFit(line);
 
-  // 2. Temperature -- the headline value, directly under the title.
-  char temp[12];
-  if (isnan(weatherTempC)) snprintf(temp, sizeof(temp), "--\xB0" "C");
-  else snprintf(temp, sizeof(temp), "%d\xB0" "C", (int)lroundf(weatherTempC));
-  u8g2.setFont(u8g2_font_6x10_tf);
-  drawCentered(temp, 26);
+  // 2. Temperature -- the headline value, so it gets the biggest font the panel
+  //    can spare. Vertical budget on this 40-row display, from font metrics read
+  //    off the board rather than guessed (7x13B asc 9 / desc 2, 5x7 asc 6,
+  //    logisoso16 asc 16, logisoso18 asc 18):
+  //
+  //      rows  2..12  title       (drawTitleFit baseline 11; the 'y' of
+  //                                "Cloudy" / "Sunny" descends to row 12)
+  //      rows 13..14  clear
+  //      rows 15..30  temperature  <- logisoso16 on baseline 31
+  //      rows 31..33  clear
+  //      rows 34..39  sun times    (5x7 on baseline 40 -- see WX_SUN_BASELINE)
+  //
+  //    16 px, not 18, and the reason is worth recording. logisoso18 does fit --
+  //    but only just: rows 13..33 are the whole budget, and its digits need 19 of
+  //    them, because the '3' puts a stray pixel one row *below* the baseline
+  //    (found by dumping the frame buffer, not by reading the font metrics, which
+  //    only report the nominal ascent). That leaves a single blank row above and
+  //    below, and on this panel one row does not read as a gap -- the temperature
+  //    and the sun times visibly ran together. Dropping to 16 px is still 60 %
+  //    taller than the 6x10 this line used to use, and buys a 2-row gap above and
+  //    a 3-row gap below.
+  //
+  //    Only digits and a minus are drawn in the big font, so the font's nominal
+  //    4 px descent never appears and the ink stops on the baseline.
+  //
+  //    The unit keeps its own small font on the same baseline rather than being
+  //    part of the big string: "degC" is inferable from context, so spending the
+  //    width on the digits makes the number readable from further away.
+  char num[8];
+  if (isnan(weatherTempC)) snprintf(num, sizeof(num), "--");
+  else snprintf(num, sizeof(num), "%d", (int)lroundf(weatherTempC));
+  static const char *WX_UNIT = "\xB0" "C";
+
+  u8g2.setFont(WX_TEMP_FONT);
+  int wNum = u8g2.getStrWidth(num);
+  u8g2.setFont(u8g2_font_5x7_tf);
+  int wUnit = u8g2.getStrWidth(WX_UNIT);
+
+  int x = (72 - (wNum + wUnit)) / 2;  // centre the number+unit pair as a whole
+  if (x < 0) x = 0;
+  u8g2.setFont(WX_TEMP_FONT);
+  u8g2.drawStr(x, WX_TEMP_BASELINE, num);
+  u8g2.setFont(u8g2_font_5x7_tf);
+  u8g2.drawStr(x + wNum, WX_TEMP_BASELINE, WX_UNIT);
 
   // 3. Next sunrise & next sunset on one compact line, earliest first. Decided
   //    live from the clock so it flips as we cross today's sunrise/sunset.
@@ -243,5 +296,5 @@ inline void renderWeatherPage() {
   snprintf(sun, sizeof(sun), "%s-%s",
            riseFirst ? rise : set, riseFirst ? set : rise);
   u8g2.setFont(u8g2_font_5x7_tf);
-  drawCentered(sun, 38);  // drawCentered re-centers for the new (shorter) width
+  drawCentered(sun, WX_SUN_BASELINE);  // re-centers for the new (shorter) width
 }
