@@ -4,7 +4,7 @@
 #include "display.h"
 #include "wifi_manager.h"
 #include "clock_page.h"
-#include "dht_sensor.h"
+#include "battery_sim.h"
 #include "analog_page.h"
 #include "mqtt_page.h"
 #include "mqtt_report.h"
@@ -24,8 +24,8 @@
 //   WAKE_BTN_PIN (GPIO3) -- optional external button: one leg to GPIO3, the other
 //     to GND. GPIO3 is deliberate: on the ESP32-C3 only the RTC pins GPIO0..GPIO5
 //     can wake the chip from *deep* sleep, and of those GPIO3 is the only one this
-//     project leaves free (0/1 = analog inputs, 2 = strapping pin, 4 = DHT11,
-//     5 = I2C SDA). Nothing needs to be wired for the firmware to work: with the
+//     project leaves free (0/1 = analog inputs, 2 = strapping pin, 4 = bike DATA
+//     sense, 5 = I2C SDA). Nothing needs to be wired for the firmware to work: with the
 //     internal pull-up the pin simply idles high and never reports a press.
 #define BOOT_BTN_PIN 9
 #define WAKE_BTN_PIN 3
@@ -54,12 +54,12 @@ static const unsigned long DEBOUNCE_MS = 40;          // button debounce window
 static const unsigned long DOUBLE_CLICK_MS = 350;     // max gap for a double click
 
 // The ordered list of pages. To add a sensor page: create a module exposing a
-// render function (see dht_sensor.h) and append it here -- auto-switching, the
+// render function (see battery_sim.h) and append it here -- auto-switching, the
 // BOOT button and the idle timeout then handle the new page automatically.
 static const PageRenderFn PAGES[] = {
+  renderBatteryPage,
   renderClockPage,
   renderWeatherPage,
-  renderDhtPage,
   renderAnalogPage,
   renderMqttPage,
   renderExchangePage,
@@ -145,9 +145,8 @@ static void buttonSyncAfterWake() {
 
 // Leave power-save mode. Everything light sleep may have reset is re-initialized
 // here: displayWake() rebuilds the I2C bus + panel and analogBegin() re-applies
-// the ADC attenuation (the DHT11 driver re-configures its pin on every read, so
-// it needs nothing). Then the radio comes back and the page timers are rebased so
-// the first frame is drawn immediately.
+// the ADC attenuation. Then the radio comes back and the page timers are rebased
+// so the first frame is drawn immediately.
 static void leavePowerSave() {
   powerSaveNoteActivity();  // also resets the idle window and wakes the panel
   analogBegin();
@@ -191,9 +190,10 @@ static void handleControlMessage() {
 
 // One iteration of the power-save loop, called from loop() instead of the normal
 // work while saving. Two halves of a PS_CYCLE_MS cycle:
-//   1. Awake: get online, take a fresh DHT11 sample, publish one MQTT report.
-//   2. Asleep: radio and panel off, CPU in light sleep until the next cycle (or
-//      until the BOOT button wakes us, which returns to normal mode).
+//   1. Awake: get online, publish one MQTT report.
+//   2. Idle: radio and panel off until the next cycle (or until the BOOT button
+//      wakes us, which returns to normal mode). The CPU stays awake throughout --
+//      the battery emulator's frames must keep going out (see battery_sim.h).
 static void powerSaveLoop() {
   if (powerSaveWorkPending()) {
     if (netSuspended) {
@@ -202,18 +202,6 @@ static void powerSaveLoop() {
     }
     wifiUpdate();   // reassociate after the sleep
     clockUpdate();  // starts NTP if it never ran
-
-    // Sample the sensor first. dhtRead() is throttled to the DHT11's 2 s minimum
-    // interval, so calling it every iteration retries it while WiFi associates --
-    // the first read after a light sleep usually fails and we do not want to
-    // publish nulls when the very next attempt would have worked. Only worth
-    // waiting for if the sensor has ever answered: with none fitted the wait
-    // would keep the board awake every cycle for nothing.
-    bool haveSample = dhtRead().valid;
-    if (!haveSample && dhtEverValid() && !powerSaveSensorWaitOver()) {
-      delay(5);
-      return;
-    }
 
     static unsigned long lastTryMs = 0;
     unsigned long now = millis();
@@ -267,7 +255,11 @@ static void powerSaveLoop() {
 void setup() {
   Serial.begin(115200);
   delay(100);
-  Serial.println(F("\n--- NTP Clock + DHT11 on 0.42\" OLED ---"));
+  Serial.println(F("\n--- Giant/Yamaha battery emulator on 0.42\" OLED ---"));
+
+  // The bike starts counting the moment it powers up, so the emulator goes first.
+  analogBegin();
+  batterySimBegin();
 
   displayBegin();
   statusLedBegin();
@@ -276,8 +268,6 @@ void setup() {
     pinMode(BTN_PINS[i], INPUT_PULLUP);  // idles high, so an unwired pin is inert
     btnLastRaw[i] = btnStable[i] = HIGH;
   }
-  dhtBegin();
-  analogBegin();
   mqttReportBegin();
   exchangeBegin();
   weatherBegin();
@@ -325,6 +315,7 @@ void loop() {
   //    while the board is asleep.
   statusLedSetSaving(powerSaveIsSaving());
   statusLedUpdate();
+  batterySimUpdate();  // status log only -- the frames themselves run in a task
 
   // 3. Power-save state machine: normal mode times out into power save, and in
   //    power save the board only wakes once a minute to report (see powerSaveLoop).

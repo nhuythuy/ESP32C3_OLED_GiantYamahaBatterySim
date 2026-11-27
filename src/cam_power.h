@@ -8,13 +8,14 @@
 // consumer can confirm the command actually took effect rather than assuming it.
 //
 // THE PIN: GPIO7. The ESP32-C3 has very little left on this board -- GPIO0/1 are the
-// analog inputs, 3 is reserved for the second button, 4 is the DHT11, 5/6 are the
-// OLED's I2C, 8 is the onboard LED and 9 is BOOT, while 2/8/9 are strapping pins and
-// 18/19 are the native USB. That leaves GPIO7 and GPIO10, which the variant header
-// only claims as the default SPI MOSI/SCK -- and no SPI peripheral exists in this
-// project. GPIO7 is picked over GPIO10 for no strong reason beyond leaving one spare;
-// what matters is that neither is an RTC pin, so this does not spend one of
-// GPIO0-GPIO5, the only pins that can ever wake the chip from deep sleep.
+// analog inputs (0 is also the battery emulator's pack-voltage sense), 3 is reserved
+// for the second button, 4 is the bike DATA sense, 5/6 are the OLED's I2C, 8 is the
+// onboard LED, 9 is BOOT and 10 is the battery emulator's TX, while 2/8/9 are
+// strapping pins and 18/19 are the native USB. GPIO7 and GPIO10 were the two pins
+// the variant header only claims as the default SPI MOSI/SCK -- and no SPI
+// peripheral exists in this project. Neither is an RTC pin, so this does not spend
+// one of GPIO0-GPIO5, the only pins that can ever wake the chip from deep sleep.
+// With GPIO10 gone, there are no free pins left.
 //
 // ⚠️ WIRING: the pin floats for the ~200 ms between reset and camPowerBegin(). If
 // this switches anything that matters, fit an external pull resistor that holds the

@@ -7,9 +7,13 @@
 // voltage.
 //
 // On the ESP32-C3 only ADC1 (GPIO0..GPIO4) is usable while WiFi is running --
-// ADC2 is claimed by the radio. GPIO4 is used by the DHT11, so the first two
-// free analog inputs are ADC1_CH0 and ADC1_CH1 on GPIO0 and GPIO1.
-#define AIN0_PIN 0  // ADC1_CH0
+// ADC2 is claimed by the radio. GPIO3 is reserved for the second button and GPIO4
+// is the bike DATA sense, so the inputs are ADC1_CH0 and ADC1_CH1 on GPIO0 / GPIO1.
+//
+// A0 is shared with the battery emulator's pack-voltage sense (battery_sim.h), so
+// it reads the pack voltage *after* the 220k/10k divider -- multiply by 23 for the
+// pack. The battery page shows the real figure.
+#define AIN0_PIN 0  // ADC1_CH0 -- also BATT_VBAT_PIN
 #define AIN1_PIN 1  // ADC1_CH1
 
 // Input range: ADC_11db is the widest attenuation and on the ESP32-C3 spans

@@ -4,14 +4,13 @@
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
 
-#include "dht_sensor.h"
 #include "mqtt_page.h"
 #include "cam_power.h"   // camPowerIsOn() for the payload's "powercam"
 #include "clock_page.h"  // clockIso8601Utc() for the payload's "ts"
 #include "secrets.h"     // MQTT_HOST, MQTT_USER, MQTT_PASS (git-ignored)
 
-// Reports the DHT11 temperature/humidity as JSON to a HiveMQ Cloud broker every
-// MQTT_PUBLISH_MS. Kept separate from the sensor/display code.
+// Reports a JSON status to a HiveMQ Cloud broker every MQTT_PUBLISH_MS. Kept
+// separate from the sensor/display code.
 
 // Broker host + credentials (MQTT_HOST / MQTT_USER / MQTT_PASS) live in
 // secrets.h so they stay out of git. HiveMQ Cloud Free is TLS-only on port 8883.
@@ -119,23 +118,15 @@ inline bool mqttPublishReading() {
   if (clockIso8601Utc(iso, sizeof(iso))) snprintf(ts, sizeof(ts), "\"%s\"", iso);
   else snprintf(ts, sizeof(ts), "null");
 
-  DhtReading r = dhtRead();
-  char temp[12], hum[12];
-  if (r.valid) {
-    snprintf(temp, sizeof(temp), "%.1f", r.temperatureC);
-    snprintf(hum, sizeof(hum), "%.0f", r.humidity);
-  } else {
-    snprintf(temp, sizeof(temp), "null");
-    snprintf(hum, sizeof(hum), "null");
-  }
-
-  // "powercam" reports back what the camera output is actually set to. It is here so
-  // a command can be *confirmed* rather than assumed: the LED alert lasts 5 s and is
-  // easy to miss, but the next report always carries the resulting state.
+  // "temperature" / "humidity" are always null: this board has no DHT11 (GPIO4 is
+  // the bike DATA sense now), but the fields stay so the envelope matches the other
+  // nodes'. "powercam" reports back what the camera output is actually set to. It is
+  // here so a command can be *confirmed* rather than assumed: the LED alert lasts 5 s
+  // and is easy to miss, but the next report always carries the resulting state.
   char payload[160];
   snprintf(payload, sizeof(payload),
-           "{\"ts\":%s,\"fs\":{\"temperature\":%s,\"humidity\":%s,\"powercam\":%d}}",
-           ts, temp, hum, camPowerIsOn() ? 1 : 0);
+           "{\"ts\":%s,\"fs\":{\"temperature\":null,\"humidity\":null,\"powercam\":%d}}",
+           ts, camPowerIsOn() ? 1 : 0);
 
   bool ok = mqttClient.publish(MQTT_TOPIC, payload, true);
   if (ok) mqttStatsRecordPublish();  // feeds the MQTT stats page
@@ -145,9 +136,8 @@ inline bool mqttPublishReading() {
   return ok;
 }
 
-// Call every loop. Keeps the connection alive and publishes a JSON reading
-// every MQTT_PUBLISH_MS, e.g. {"temperature":23.4,"humidity":45}. When the
-// sensor is not connected the fields are published as null.
+// Call every loop. Keeps the connection alive and publishes a JSON report every
+// MQTT_PUBLISH_MS.
 inline void mqttReportUpdate() {
   mqttReportPoll();  // service keepalive/ACKs and inbound commands
   mqttStatsSetConnected(mqttClient.connected());  // drives the MQTT page display

@@ -1,4 +1,4 @@
-# ESP32-C3 OLED Demo — Project Conventions
+# ESP32-C3 Giant/Yamaha Battery Emulator — Project Conventions
 
 Working conventions for this project. Follow them for new work so they don't
 need restating each session.
@@ -6,15 +6,18 @@ need restating each session.
 ## What this is
 
 An **ESP32-C3** driving a **0.42" 72×40 SSD1306 OLED** (PlatformIO + Arduino
-framework). It shows a multi-page display and publishes sensor data over MQTT:
+framework), forked from `ESP32C3_OLED_Demo`. Its job is to **emulate the battery
+of a Giant SyncDrive / Yamaha PW (3-pin) eBike**, so a regular 36 V pack can power
+the bike (see §14). Around that it keeps the demo's multi-page display and MQTT:
 
+- **Battery** page — pack voltage, reported %, battery bar, TX activity dot.
 - **Clock** page — NTP-synced date/time (Europe/Oslo).
-- **DHT11** page — temperature / humidity.
-- **Analog** page — two ADC input voltages.
+- **Analog** page — two ADC input voltages (A0 doubles as the pack-voltage sense).
 - **MQTT** page — publish-rate stats (last minute / last day).
-- Publishes DHT11 readings as JSON to a HiveMQ Cloud broker every 10 s.
+- Publishes a JSON status to a HiveMQ Cloud broker every 10 s.
 - **Power save** — after 1 minute without a BOOT press the display goes black and
-  the board only wakes every 5 minutes to publish one reading (see §12).
+  the radio only comes up every `PS_CYCLE_MS` to publish one report. The CPU
+  never sleeps: the emulator has to keep sending (see §12, §14).
 
 ## Build / flash / monitor
 
@@ -40,15 +43,15 @@ its data and its rendering**. Current modules:
 | `main.cpp` | **Only** setup + global orchestration (WiFi, button, page-switch state machine). No drawing, no sensor I/O, no time formatting. |
 | `display.h` | The `u8g2` panel object, I2C pins, `drawCentered()`, `displayBegin()`, `displayRenderPage()`, the `PageRenderFn` type. |
 | `wifi_manager.h` | Non-blocking multi-AP WiFi manager (`WIFI_APS[]` list, `wifiBegin()`, `wifiUpdate()`). |
+| `battery_sim.h` | Giant/Yamaha battery emulator: frame sender task, pack-voltage sense + the battery page (§14). |
 | `clock_page.h` | NTP setup + clock page. |
-| `dht_sensor.h` | DHT11 data + its page. |
 | `analog_page.h` | Analog inputs + their page. |
 | `mqtt_report.h` | MQTT publishing (TLS to HiveMQ). |
 | `mqtt_page.h` | Publish-rate stats + their page. |
 | `exchange_page.h` | NOK/VND + USD/NOK rates, fetched in a background task. |
 | `weather_page.h` | Sunrise/sunset + next rain/snow (or sky), fetched in a background task. |
 | `about_page.h` | Connected WiFi SSID + IP address. |
-| `power_save.h` | Normal/power-save mode machine: idle timeout, panel off, CPU light sleep, BOOT-button wake-up. |
+| `power_save.h` | Normal/power-save mode machine: idle timeout, panel off, BOOT-button wake-up. CPU light sleep is built in but switched off (§12). |
 | `status_led.h` | Onboard LED heartbeat: 1 Hz even blink normally, 1 Hz 5 % wink in power save. |
 | `cam_power.h` | Camera power output on GPIO7, switched by the `{"PowerCam":0/1}` MQTT command. |
 
@@ -58,7 +61,7 @@ The toolchain is `-std=gnu++11` (no C++17 `inline` variables), so:
 
 - The project compiles as a **single `.cpp`** (`main.cpp`). Every other module is
   a **header-only `.h`** included once (guarded by `#pragma once`).
-- Globals (`u8g2`, `dht`, `mqttClient`, bucket arrays, …) are defined **directly
+- Globals (`u8g2`, `battFrame`, `mqttClient`, bucket arrays, …) are defined **directly
   in their headers**; free functions are marked `inline`.
 - **Consequence:** do **not** add a second `.cpp` that includes these headers —
   it causes multiple-definition linker errors. If a second `.cpp` ever becomes
@@ -76,7 +79,7 @@ The toolchain is `-std=gnu++11` (no C++17 `inline` variables), so:
 ### 4. Page module shape (mirror the existing ones)
 
 - `xxxBegin()` — one-time init, called from `setup()`.
-- A data accessor returning a struct (e.g. `dhtRead()` → `{valid, …}`).
+- A data accessor returning a struct (e.g. `batterySimRead()` → `{packV, soc, …}`).
 - `renderXxxPage()` — draws the page.
 - Optional `xxxUpdate()` — periodic servicing, called every loop from `main`
   (e.g. `clockUpdate()`, `mqttReportUpdate()`).
@@ -95,14 +98,19 @@ The toolchain is `-std=gnu++11` (no C++17 `inline` variables), so:
   weather page gives its temperature `logisoso16` and pushes the sun line to
   baseline 40. Keep **at least two blank rows** between lines when you do: on a
   40-row panel a single blank row does not read as a gap, and the lines visibly
-  run together.
+  run together. The battery page has no header at all: `helvB10` voltage at
+  baseline 12, the % line at 24, and a battery bar on rows 28–38.
 - ⚠️ **Verify a layout by dumping the frame buffer, not by trusting font metrics.**
   `u8g2.getAscent()` reports the nominal ascent and misses per-glyph overshoot —
   logisoso18's `3` puts a pixel a row *below* the baseline, which is what made an
   18 px temperature collide with the line beneath it. Render into the buffer and
   print `getBufferPtr()` as ASCII (one line per row) to see exactly which rows are
   inked; it costs one throwaway block in `setup()` and settles the question
-  without looking at the panel.
+  without looking at the panel. It also works **without the board**: U8g2 is plain
+  C, so compile `.pio/libdeps/*/U8g2/src/clib/*.c` with `gcc` next to a small file
+  that repeats the page's draw calls on a `u8g2_Setup_ssd1306_i2c_72x40_er_f(&u,
+  U8G2_R0, u8x8_byte_empty, u8x8_dummy_cb)` display, then dump the buffer the same
+  way (byte `(y/8)*72 + x`, bit `y%8`). That is how the battery page was checked.
 
 ### 6. Non-blocking main loop
 
@@ -112,6 +120,9 @@ The toolchain is `-std=gnu++11` (no C++17 `inline` variables), so:
   `AUTO_SWITCH_MS`; the manual hold times out after `MANUAL_TIMEOUT_MS`.
 - A blocking network fetch (e.g. the exchange-rate HTTPS GET) runs in a
   background FreeRTOS task, never in `loop()`; the page renders cached values.
+- `loop()` is still not real-time: the MQTT/TLS reconnect is a blocking handshake
+  of seconds. Anything with a hard deadline therefore does not live in `loop()` at
+  all — the battery frames run in their own higher-priority task (§14).
 
 ### 6b. The onboard LED says which mode we are in
 
@@ -149,7 +160,8 @@ than shortening `PS_SLEEP_CHUNK_MS` for everyone.
 ### 7. Blinking = the monochrome "alarm" cue
 
 Error / not-connected states blink at ~1 Hz via `(millis() / 500) % 2`.
-Examples: DHT11 shows a blinking `N/A`; the MQTT page blinks its header and
+Examples: the battery page blinks `LOW` while the low-% floor latch holds; the
+MQTT page blinks its header and
 shows `Min: 0 / Day: 0` when the broker is disconnected.
 
 ### 8. BOOT button
@@ -169,9 +181,10 @@ shows `Min: 0 / Day: 0` when the broker is disconnected.
 | GPIO8 | Onboard LED — a plain LED, **active low** (not a WS2812) |
 | GPIO9 | BOOT button |
 | GPIO3 | Second button (optional, external: pin → button → GND; `USE_WAKE_BTN`) |
-| GPIO4 | DHT11 data |
+| GPIO10 | Battery emulator TX → PC817 opto → bike DATA (`battery_sim.h`) |
+| GPIO4 | Bike DATA sense via 68k/100k divider — only read with `BATT_USE_WAKE 1` |
 | GPIO7 | Camera power output (`cam_power.h`), **active high** by default |
-| GPIO0 / GPIO1 | Analog inputs A0 / A1 (ADC1_CH0 / CH1) |
+| GPIO0 / GPIO1 | Analog inputs A0 / A1 (ADC1_CH0 / CH1). **A0 is also the pack-voltage sense** (220k/10k divider) |
 
 - Avoid strapping pins **GPIO2 / GPIO8 / GPIO9** for new peripherals. GPIO8 already
   hosts the onboard LED; it only matters as a strapping pin at reset, and an LED to
@@ -180,11 +193,11 @@ shows `Min: 0 / Day: 0` when the broker is disconnected.
   header (`PIN_NEOPIXEL 2`) suggests — that belongs to the Adafruit QT Py this
   project borrows its board definition from. Driving GPIO8 with an RMT pulse train
   leaves the pin idling high, so the LED just sits on; use `digitalWrite`.
-- **GPIO7 and GPIO10 are the only free pins left.** The variant header claims them as
-  the default SPI MOSI/SCK, but no SPI peripheral exists here, so they are the pins to
-  reach for. GPIO7 is now the camera output; GPIO10 is the last spare. Prefer these
-  over GPIO0–GPIO5 for plain outputs — those are the only deep-sleep-capable wake
-  pins and should be kept for inputs.
+- **No free pins are left.** GPIO7 and GPIO10 were the last two (the variant header
+  only claims them as the default SPI MOSI/SCK, and no SPI peripheral exists here);
+  GPIO7 is the camera output and GPIO10 the battery TX. A new output has to displace
+  something — the camera output is the obvious candidate on a bike. Keep
+  GPIO0–GPIO5 for inputs: they are the only deep-sleep-capable wake pins.
 - An output pin **floats between reset and its `xxxBegin()`** (~200 ms). If it
   switches anything that matters, fit an external pull resistor holding the load off
   during that window rather than trusting the boot state.
@@ -220,11 +233,13 @@ external divider; never exceed ~3.3 V on a pin.
   them in step:
 
   ```json
-  {"ts":"2026-07-28T08:46:32.508Z","fs":{"temperature":23.4,"humidity":45,"powercam":0}}
+  {"ts":"2026-07-28T08:46:32.508Z","fs":{"temperature":null,"humidity":null,"powercam":0}}
   ```
 
   Anything unavailable is JSON `null`, never a sentinel value: `ts` until NTP has
-  set the clock, a field when its sensor did not answer.
+  set the clock, a field when its sensor did not answer. This board has no DHT11
+  (GPIO4 went to the bike DATA sense), so `temperature` / `humidity` are always
+  `null` — kept rather than dropped so the envelope matches the sibling nodes.
 - `setInsecure()` (skip cert validation) is used for the demo; pin HiveMQ's CA
   with `setCACert(...)` for production.
 - **Inbound commands** arrive on `Node1/Control1` (`MQTT_CONTROL_TOPIC`), subscribed
@@ -269,20 +284,20 @@ Two modes, driven by BOOT-button activity:
 - **ACTIVE** — everything as described above. Entered at boot and on every press;
   lasts `PS_ACTIVE_MS` (1 min) after the last press.
 - **SAVING** — panel off (`displaySleep()`), no rendering, background fetch tasks
-  paused (they poll `powerSaveIsSaving()`). Every `PS_CYCLE_MS` (5 min) the board
-  wakes, brings the radio up (`wifiResume()`), reads the DHT11 and publishes one
-  report (`mqttPublishReading()`), then drops the network
-  (`mqttReportSuspend()` + `wifiSuspend()`) and light-sleeps out the rest of the
-  cycle. `PS_WINDOW_MS` (20 s) caps the awake time when the network is down.
+  paused (they poll `powerSaveIsSaving()`). Every `PS_CYCLE_MS` (30 s) the radio
+  comes up (`wifiResume()`), publishes one report (`mqttPublishReading()`), then
+  drops the network (`mqttReportSuspend()` + `wifiSuspend()`) for the rest of the
+  cycle. `PS_WINDOW_MS` (20 s) caps the online time when the network is down.
   The active-mode publish rate (`MQTT_PUBLISH_MS`, 10 s) is unchanged — it only
   applies while somebody is actually watching the display.
-- The first DHT11 read after a wake usually fails (pin config reset), so the cycle
-  retries the sensor for up to `PS_SENSOR_WAIT_MS` (6 s) before publishing rather
-  than sending nulls. The wait is skipped entirely unless `dhtEverValid()` — with
-  no sensor fitted it would otherwise keep the board awake every cycle for nothing.
 
 Rules of thumb for changes here:
 
+- ⚠️ **`PS_USE_LIGHT_SLEEP` is `false` and must stay that way** while the battery
+  emulator runs. A light-sleeping CPU sends no frames, and the motor shuts down
+  after ~4 s without one — the bike would cut out a minute after the last button
+  press. Everything below describes the light-sleep machinery, which is kept
+  working for a build without the emulator.
 - ⚠️ **Light sleep resets pin configuration on the ESP32-C3** (the core is built
   with `CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND`). Anything holding pin state must
   be re-initialized on wake, or it silently stops working:
@@ -292,7 +307,6 @@ Rules of thumb for changes here:
     while the rest of the firmware happily keeps running.
   - **BOOT button pull-up**: re-applied after every sleep chunk in `powerSaveIdle()`.
   - **ADC attenuation**: `analogBegin()` is re-run from `leavePowerSave()`.
-  - The DHT11 driver sets its own pin mode on every read, so it needs nothing.
 - **Sleep in chunks, don't trust GPIO wake-up alone.** `powerSaveIdle()` sleeps
   `PS_SLEEP_CHUNK_MS` (250 ms) at a time and returns to `loop()`, so the button is
   also polled through the normal debounced path. GPIO wake-up ends a chunk
@@ -308,8 +322,8 @@ Rules of thumb for changes here:
 - `power_save.h` owns only the mode + sleep mechanics; **`main.cpp` drives the
   network side** of a cycle (`powerSaveLoop()`), keeping the module free of
   WiFi/MQTT dependencies.
-- No CPU-frequency scaling: the DHT11 bit-banging and USB-CDC serial are timing
-  sensitive, and the CPU is light-sleeping ~95 % of the time anyway.
+- No CPU-frequency scaling: the emulator's UART and USB-CDC serial are timing
+  sensitive.
 - Light sleep suspends USB-CDC serial, so `pio device monitor` and uploads cannot
   reach a sleeping board. `PS_SKIP_SLEEP_ON_USB` (default on) therefore skips light
   sleep whenever a USB host is present (`HWCDC::isPlugged()`, driven by USB SOF
@@ -320,6 +334,42 @@ Rules of thumb for changes here:
 ### 13. Dependencies
 
 Add libraries to `platformio.ini` under `lib_deps`.
+
+### 14. Battery emulator (`battery_sim.h`)
+
+Makes a regular 36 V (10s) pack look like an original Giant SyncDrive / Yamaha PW
+3-pin battery to the motor. Ported from `syncdrive_emulator_esp32c3_oled.ino`, which
+is based on gamerpaddy's Nano sketch (pastebin.com/34SdehGt) and
+https://wiki.recessim.com/view/Yamaha_EBike_Battery_Dongle.
+
+- **Protocol:** 2400 baud 8E1, one 19-byte frame every 250 ms on the single DATA
+  wire. The motor only checks the checksum and the battery %, and **shuts down after
+  ~4 s without a valid frame**. Everything else in the frame is constant or ignored;
+  byte 10 is the capacity the bike is told (42 = 400 Wh, 53 = 500 Wh, 84 = 800 Wh).
+- **Wiring:** GPIO10 → PC817 LED cathode, anode → 220R → 3V3, so TX low pulls DATA
+  low and the idle-high UART leaves DATA released between frames. Pack + → 220k /
+  10k → GPIO0 (42 V gives ~1.83 V). Bike DATA → 68k / 100k → GPIO4, read only with
+  `BATT_USE_WAKE 1` (send only while the motor holds DATA high); the default 0 sends
+  continuously. The original sketch used TX = GPIO7 and VBAT = GPIO3; both were
+  already taken here.
+- ⚠️ **Frames go out from their own FreeRTOS task** (priority 5, above `loop()` and
+  the fetch tasks at 1), never from `loop()`, which a TLS reconnect can stall for
+  seconds. `vTaskDelayUntil()` keeps the 250 ms grid drift-free. The task must never
+  wait on anything but its timer — so it does not log (a USB-CDC write can wait on
+  the host); `batterySimUpdate()` prints the `BATT:` status line from `loop()`
+  every 5 s instead.
+- ⚠️ **No light sleep** — see §12.
+- **Reported %** comes from the pack voltage, averaged over 20 samples (5 s) and
+  mapped linearly from `BATT_V_EMPTY` (33.0 V → 0 %) to `BATT_V_FULL` (41.5 V →
+  100 %). It never goes below `BATT_SOC_FLOOR` (10 %), so voltage sag on a hill
+  cannot make the motor cut out; once it touches the floor it latches there until
+  the pack is back above `BATT_SOC_RELEASE` (30 %), i.e. charged. The real
+  low-voltage protection is therefore the pack's own BMS.
+- **Calibrate** with `BATT_VBAT_TRIM` until the battery page agrees with a
+  multimeter on the pack.
+- GPIO0 is shared with the Analog page's A0, which shows the *divided* voltage.
+  The ADC is safe to read from both the task and `loop()`; `batterySimBegin()` takes
+  the first reading itself so the core's one-time calibration setup cannot race.
 
 ## ⚠️ Credentials
 

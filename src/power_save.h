@@ -11,9 +11,8 @@
 //              publishes every MQTT_PUBLISH_MS. Entered at boot and on every
 //              BOOT-button press; lasts PS_ACTIVE_MS after the last press.
 //   SAVING  -- the panel is off and nothing is drawn. Once every PS_CYCLE_MS the
-//              board wakes, reads the DHT11, publishes one MQTT report, and goes
-//              back to sleep. A BOOT press returns it to ACTIVE for another
-//              PS_ACTIVE_MS.
+//              radio comes up, publishes one MQTT report, and goes back off. A
+//              BOOT press returns it to ACTIVE for another PS_ACTIVE_MS.
 //
 // This module owns the *mode* plus the sleep mechanics (panel off, CPU light
 // sleep, button wake-up). It deliberately knows nothing about WiFi/MQTT: main.cpp
@@ -31,17 +30,15 @@ static const unsigned long PS_ACTIVE_MS = 60000;              // normal window a
 static const unsigned long PS_CYCLE_MS = 30000;               // save-mode report interval
 static const unsigned long PS_WINDOW_MS = 20000;              // max awake time per report
 
-// How long to keep retrying the DHT11 before publishing anyway. The first read
-// after a light sleep usually fails (the data pin's configuration is reset while
-// asleep) and the sensor can only be sampled every 2 s, so a couple of retries
-// are needed to get a real sample instead of publishing nulls. Bounded, so a
-// disconnected sensor cannot hold the board awake for the whole window.
-static const unsigned long PS_SENSOR_WAIT_MS = 6000;
-
-// Light sleep stops the CPU (~hundreds of uA) between reports. Set to false to
-// keep the CPU running and only blank the display -- useful when debugging, since
-// light sleep also suspends the USB-CDC serial link while the board is asleep.
-static const bool PS_USE_LIGHT_SLEEP = true;
+// Light sleep stops the CPU (~hundreds of uA) between reports. With it false the
+// CPU keeps running and power save only blanks the display and drops the radio.
+//
+// ⚠️ MUST STAY false WHILE THE BATTERY EMULATOR RUNS (battery_sim.h). A light-
+// sleeping CPU sends no frames, and the motor shuts down after ~4 s without one --
+// so turning this on would cut the bike out a minute after the last button press.
+// Everything below it (chunked sleep, GPIO wake-up, re-applying pin state) is kept
+// working for a build without the emulator.
+static const bool PS_USE_LIGHT_SLEEP = false;
 
 // Don't light-sleep while a USB host is attached. Light sleep clock-gates the
 // USB-Serial-JTAG peripheral, so `pio device monitor` and firmware uploads fail
@@ -175,12 +172,6 @@ inline void powerSaveWorkDone() { psCycleDone = true; }
 // and sleep instead of draining the battery on a broken connection.
 inline bool powerSaveWindowExpired() {
   return (millis() - psCycleStartMs) >= PS_WINDOW_MS;
-}
-
-// True once we have waited long enough for a good sensor reading; after this the
-// report goes out with whatever the sensor gave us (nulls if it never answered).
-inline bool powerSaveSensorWaitOver() {
-  return (millis() - psCycleStartMs) >= PS_SENSOR_WAIT_MS;
 }
 
 // Sleep one chunk of the current cycle. Call repeatedly from the loop: it returns
