@@ -332,6 +332,7 @@ void loop() {
   // 3. Power-save state machine: normal mode times out into power save, and in
   //    power save the board only wakes once a minute to report (see powerSaveLoop).
   powerSaveUpdate();
+  wifiSetActive(!powerSaveIsSaving());  // display on -> WiFi retries every 20 s, not minutes
   if (powerSaveIsSaving()) {
     powerSaveLoop();
     return;

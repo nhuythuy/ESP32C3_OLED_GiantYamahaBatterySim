@@ -42,7 +42,7 @@ its data and its rendering**. Current modules:
 |------|----------------|
 | `main.cpp` | **Only** setup + global orchestration (WiFi, button, page-switch state machine). No drawing, no sensor I/O, no time formatting. |
 | `display.h` | The `u8g2` panel object, I2C pins, `drawCentered()`, `displayBegin()`, `displayRenderPage()`, the `PageRenderFn` type. |
-| `wifi_manager.h` | Non-blocking WiFi manager: scans for the `WIFI_APS[]` networks, connects to the strongest one seen, and keeps the radio **off** with a growing back-off (1 → 15 min) when none is in range (`wifiBegin()`, `wifiUpdate()`, `wifiBackingOff()`, `wifiRetryNow()`). |
+| `wifi_manager.h` | Non-blocking WiFi manager: scans for the `WIFI_APS[]` networks, connects to the strongest one seen, and keeps the radio **off** between retries when none is in range: every 20 s while the display is on, 1 → 5 min in power save (`wifiBegin()`, `wifiUpdate()`, `wifiBackingOff()`, `wifiRetryNow()`, `wifiSetActive()`). Transmit power 8.5 dBm (§11). |
 | `battery_sim.h` | Giant/Yamaha battery emulator: frame sender task, pack-voltage sense + the battery page (§14). |
 | `clock_page.h` | NTP setup + clock page. |
 | `analog_page.h` | Analog inputs + their page. |
@@ -242,6 +242,15 @@ external divider; never exceed ~3.3 V on a pin.
   `null` — kept rather than dropped so the envelope matches the sibling nodes.
 - `setInsecure()` (skip cert validation) is used for the demo; pin HiveMQ's CA
   with `setCACert(...)` for production.
+- ⚠️ **WiFi transmit power is 8.5 dBm** (`WIFI_TX_POWER` in `wifi_manager.h`), not
+  the 19.5 dBm default. This board hears APs fine but its own frames do not get
+  through at full power — a known antenna-matching fault of these small C3 boards.
+  Measured, same board and hotspot: at 19.5 dBm every attempt failed with reason 2
+  `AUTH_EXPIRE` / 39 `TIMEOUT` even at −42 dBm; at 8.5 dBm it connected in 1.6 s.
+  Scans are receive-only and look perfect either way, so a strong RSSI in the scan
+  proves nothing about the link. The "did not connect" log line prints the
+  driver's disconnect reason; 15 (4-way handshake timeout) is the one that means a
+  wrong password.
 - **Inbound commands** arrive on `Node1/Control1` (`MQTT_CONTROL_TOPIC`), subscribed
   on every connect. Any payload brings the board out of power save — same effect as a
   button press — and fires the LED's 5 s alert burst (§6b).
@@ -321,12 +330,16 @@ Rules of thumb for changes here:
   the next cycle reconnects cleanly instead of writing to a dead socket.
 - **No known network → no radio.** Out of range of every `WIFI_APS[]` entry (the
   bike, parked), the WiFi manager backs off with the radio off, and a report cycle
-  that finds `wifiBackingOff()` is skipped without powering the radio at all. A
-  button press ends the back-off early (`wifiRetryNow()`, at most one scan per
-  15 s). Reconnects try the last good AP directly before scanning, so at home a
-  report costs no more radio time than before. Measured before this existed: the
-  old manager tried six APs in turn, 8 s each, forever, with the radio on the
-  whole time.
+  that finds `wifiBackingOff()` is skipped without powering the radio at all. The
+  wait grows 1, 2, 4, then 5 min in power save; while the display is on it is
+  capped at 20 s (`wifiSetActive()`), so a hotspot switched on next to the board is
+  picked up without a button press. A button press ends the back-off early
+  (`wifiRetryNow()`, at most one scan per 15 s). Reconnects try the last good AP
+  directly before scanning: measured, a power-save report then costs ~0.8 s to
+  associate + ~1.4 s TLS + publish. Before this existed the old manager tried six
+  APs in turn, 8 s each, forever, with the radio on the whole time.
+- The **About page** says what WiFi is doing while not connected: `Scanning...`,
+  `Joining <ssid>`, or `No WiFi / retry 12s`.
 - ⚠️ A **hidden** SSID never appears in a scan, so it is never tried. Keep the
   `WIFI_APS[]` networks visible.
 - `power_save.h` owns only the mode + sleep mechanics; **`main.cpp` drives the

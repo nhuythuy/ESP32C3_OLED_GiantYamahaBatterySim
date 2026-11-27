@@ -15,9 +15,11 @@
 //                 next candidate. All candidates failed -> BACKOFF.
 //   CONNECTED  -- nothing to do. If the link drops, the same AP is retried
 //                 directly; a scan follows only if that fails.
-//   BACKOFF    -- radio OFF. Scan again after 1, 2, 4, 8, then every 15 min. A
-//                 connection resets the wait, and so does a button press (someone
-//                 at the bike may want the clock or MQTT) -- see wifiRetryNow().
+//   BACKOFF    -- radio OFF. While the display is on (somebody is looking) it
+//                 looks again every WIFI_ACTIVE_RETRY_MS, so a hotspot switched on
+//                 next to the board is picked up without a button press. In power
+//                 save it waits 1, 2, 4, then every 5 min. A connection resets
+//                 the wait, and so does a button press -- see wifiRetryNow().
 //   SUSPENDED  -- radio off because power save asked for it (wifiSuspend()).
 //
 // Reconnects take the direct path first: wifiResume() retries the AP we were last
@@ -38,15 +40,31 @@
 
 // How long to wait for one AP to connect before trying the next.
 static const unsigned long WIFI_ATTEMPT_MS = 8000;
-// Back-off between scans while no known network is in range: doubles from MIN to MAX.
+// Back-off between scans in power save while no known network is in range:
+// doubles from MIN to MAX. A scan with nothing known in range is ~3 s of radio,
+// so even at MAX the board finds a network within 5 min for ~1 % radio duty.
 static const unsigned long WIFI_BACKOFF_MIN_MS = 60000UL;
-static const unsigned long WIFI_BACKOFF_MAX_MS = 15UL * 60000UL;
+static const unsigned long WIFI_BACKOFF_MAX_MS = 5UL * 60000UL;
+// While the display is on, retry this often instead -- someone is at the board,
+// and that window lasts only PS_ACTIVE_MS after the last button press.
+static const unsigned long WIFI_ACTIVE_RETRY_MS = 20000;
 // A button press ends a back-off early, but never sooner than this after it began,
 // so paging through the display does not set off a scan per click.
 static const unsigned long WIFI_RESCAN_GUARD_MS = 15000;
 // An async scan normally finishes in 2-4 s; give up on one that hangs.
 static const unsigned long WIFI_SCAN_TIMEOUT_MS = 10000;
 static const size_t WIFI_MAX_CANDIDATES = 8;
+
+// ⚠️ Transmit power, lowered from the 19.5 dBm default. This board hears APs fine
+// but its own frames do not get through at full power -- a known fault of these
+// small ESP32-C3 boards' antenna matching. Measured, same board, same hotspot:
+//   19.5 dBm: never connects -- reason 2 AUTH_EXPIRE (the AP never answered the
+//             first auth frame) or 39 TIMEOUT, even with the phone at -42 dBm;
+//             an office AP at -63 dBm failed the same way.
+//    8.5 dBm: connected in 1.6 s.
+// Scans are receive-only, so they looked perfect throughout -- don't take a good
+// RSSI in the scan as proof that the link works.
+static const wifi_power_t WIFI_TX_POWER = WIFI_POWER_8_5dBm;
 
 enum WifiState : uint8_t {
   WIFI_ST_SUSPENDED,
@@ -67,10 +85,21 @@ static size_t wifiCandCount = 0;
 static size_t wifiCandPos = 0;
 static unsigned long wifiWaitMs = 0;                       // length of the current back-off
 static unsigned long wifiNextWaitMs = WIFI_BACKOFF_MIN_MS; // length of the next one
+static bool wifiActive = true;  // display on (normal mode) -> short retries, see wifiSetActive()
+
+// Why the AP last dropped us (wifi_err_reason_t), for the "did not connect" log.
+// wl_status_t alone says only "disconnected"; this says wrong password vs. no
+// answer vs. AP refused. Set from the WiFi event task, read from loop().
+static volatile uint8_t wifiLastReason = 0;
+
+static void wifiOnDisconnect(WiFiEvent_t, WiFiEventInfo_t info) {
+  wifiLastReason = info.wifi_sta_disconnected.reason;
+}
 
 static void wifiRadioOn() {
   if (WiFi.getMode() != WIFI_STA) WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);  // this manager owns (re)connection, not the stack
+  WiFi.setTxPower(WIFI_TX_POWER);  // reset by every WIFI_OFF -> STA, so set it each time
 }
 
 static void wifiRadioOff() {
@@ -79,8 +108,14 @@ static void wifiRadioOff() {
   WiFi.mode(WIFI_OFF);
 }
 
+// The back-off actually in force: capped at WIFI_ACTIVE_RETRY_MS while the display
+// is on. Computed on the fly, so pressing a button mid-back-off shortens it at once.
+static unsigned long wifiEffectiveWaitMs() {
+  return (wifiActive && wifiWaitMs > WIFI_ACTIVE_RETRY_MS) ? WIFI_ACTIVE_RETRY_MS : wifiWaitMs;
+}
+
 static bool wifiBackoffDue() {
-  return (millis() - wifiStateMs) >= wifiWaitMs;
+  return (millis() - wifiStateMs) >= wifiEffectiveWaitMs();
 }
 
 static void wifiStartAttempt(size_t idx) {
@@ -88,6 +123,7 @@ static void wifiStartAttempt(size_t idx) {
   wifiIdx = idx;
   wifiState = WIFI_ST_CONNECTING;
   wifiStateMs = millis();
+  wifiLastReason = 0;
   Serial.print(F("WiFi: connecting to \""));
   Serial.print(WIFI_APS[idx].ssid);
   Serial.println(F("\"..."));
@@ -122,9 +158,14 @@ static void wifiEnterBackoff(const char *why) {
   wifiState = WIFI_ST_BACKOFF;
   wifiStateMs = millis();
   wifiWaitMs = wifiNextWaitMs;
-  wifiNextWaitMs = (wifiNextWaitMs * 2 > WIFI_BACKOFF_MAX_MS) ? WIFI_BACKOFF_MAX_MS
-                                                              : wifiNextWaitMs * 2;
-  Serial.printf("WiFi: %s -> radio off, next scan in %lu s\n", why, wifiWaitMs / 1000);
+  // Only power-save failures grow the schedule. The short retries while the
+  // display is on must not push the first power-save scan out to the maximum.
+  if (!wifiActive) {
+    wifiNextWaitMs = (wifiNextWaitMs * 2 > WIFI_BACKOFF_MAX_MS) ? WIFI_BACKOFF_MAX_MS
+                                                                : wifiNextWaitMs * 2;
+  }
+  Serial.printf("WiFi: %s -> radio off, next scan in %lu s\n", why,
+                wifiEffectiveWaitMs() / 1000);
 }
 
 // Turn a finished scan into a candidate list: every configured AP that was seen,
@@ -167,6 +208,7 @@ static void wifiFinishScan(int16_t found) {
 
 // Start up. Call once from setup().
 inline void wifiBegin() {
+  WiFi.onEvent(wifiOnDisconnect, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   wifiStartScan();
 }
 
@@ -192,10 +234,15 @@ inline void wifiUpdate() {
         return;
       }
       if ((now - wifiStateMs) < WIFI_ATTEMPT_MS) return;
-      // wl_status_t: 1 = SSID not found, 4 = connect failed (e.g. wrong password),
-      // 6 = disconnected (no answer / still associating).
-      Serial.printf("WiFi: \"%s\" did not connect (status %d)\n", WIFI_APS[wifiIdx].ssid,
-                    (int)WiFi.status());
+      // wl_status_t: 1 = SSID not found, 4 = connect failed, 6 = disconnected. The
+      // reason is the AP's side of it, e.g. 15 = 4-way handshake timeout (usually
+      // a wrong password).
+      {
+        uint8_t reason = wifiLastReason;
+        Serial.printf("WiFi: \"%s\" did not connect (status %d, reason %u %s)\n",
+                      WIFI_APS[wifiIdx].ssid, (int)WiFi.status(), (unsigned)reason,
+                      reason ? WiFi.disconnectReasonName((wifi_err_reason_t)reason) : "-");
+      }
       if (++wifiCandPos < wifiCandCount) {
         wifiStartAttempt(wifiCand[wifiCandPos]);
       } else if (wifiDirect) {
@@ -242,11 +289,18 @@ inline bool wifiBackingOff() {
   return wifiState == WIFI_ST_BACKOFF && !wifiBackoffDue();
 }
 
-// Seconds until the next scan, for logging (0 when not backing off).
+// Seconds until the next scan, for the log and the About page (0 when not backing off).
 inline unsigned long wifiBackoffRemainingS() {
   if (!wifiBackingOff()) return 0;
-  return (wifiWaitMs - (millis() - wifiStateMs)) / 1000;
+  return (wifiEffectiveWaitMs() - (millis() - wifiStateMs) + 999) / 1000;
 }
+
+// Tell the manager whether the display is on (normal mode). Call every loop.
+inline void wifiSetActive(bool active) { wifiActive = active; }
+
+// What the manager is doing, for the About page while not connected.
+inline WifiState wifiCurrentState() { return wifiState; }
+inline const char *wifiCurrentSsid() { return WIFI_APS[wifiIdx].ssid; }
 
 // A button was pressed: whoever is at the bike may want the clock or MQTT, so end
 // a back-off early (but no sooner than WIFI_RESCAN_GUARD_MS after it began) and
