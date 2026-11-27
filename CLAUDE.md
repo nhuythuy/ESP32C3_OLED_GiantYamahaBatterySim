@@ -12,7 +12,6 @@ the bike (see §14). Around that it keeps the demo's multi-page display and MQTT
 
 - **Battery** page — pack voltage, reported %, battery bar, TX activity dot.
 - **Clock** page — NTP-synced date/time (Europe/Oslo).
-- **Analog** page — two ADC input voltages (A0 doubles as the pack-voltage sense).
 - **MQTT** page — publish-rate stats (last minute / last day).
 - Publishes a JSON status to a HiveMQ Cloud broker every 10 s.
 - **Power save** — after 1 minute without a BOOT press the display goes black and
@@ -44,8 +43,8 @@ its data and its rendering**. Current modules:
 | `display.h` | The `u8g2` panel object, I2C pins, `drawCentered()`, `displayBegin()`, `displayRenderPage()`, the `PageRenderFn` type. |
 | `wifi_manager.h` | Non-blocking WiFi manager: scans for the `WIFI_APS[]` networks, connects to the strongest one seen, and keeps the radio **off** between retries when none is in range: every 20 s while the display is on, 1 → 5 min in power save (`wifiBegin()`, `wifiUpdate()`, `wifiBackingOff()`, `wifiRetryNow()`, `wifiSetActive()`). Transmit power 8.5 dBm (§11). |
 | `battery_sim.h` | Giant/Yamaha battery emulator: frame sender task, pack-voltage sense + the battery page (§14). |
+| `battery_selftest.h` | Reads the emulator's own frames back and checks every byte (`BATT_SELFTEST`, §14); compiles to nothing when off. |
 | `clock_page.h` | NTP setup + clock page. |
-| `analog_page.h` | Analog inputs + their page. |
 | `mqtt_report.h` | MQTT publishing (TLS to HiveMQ). |
 | `mqtt_page.h` | Publish-rate stats + their page. |
 | `exchange_page.h` | NOK/VND + USD/NOK rates, fetched in a background task. |
@@ -182,9 +181,10 @@ shows `Min: 0 / Day: 0` when the broker is disconnected.
 | GPIO9 | BOOT button |
 | GPIO3 | Second button (optional, external: pin → button → GND; `USE_WAKE_BTN`) |
 | GPIO10 | Battery emulator TX → PC817 opto → bike DATA (`battery_sim.h`) |
-| GPIO4 | Bike DATA sense via 68k/100k divider — only read with `BATT_USE_WAKE 1` |
+| GPIO4 | Bike DATA sense via 68k/100k divider — only read with `BATT_USE_WAKE 1`, or as the UART receiver of `BATT_SELFTEST 2` |
 | GPIO7 | Camera power output (`cam_power.h`), **active high** by default |
-| GPIO0 / GPIO1 | Analog inputs A0 / A1 (ADC1_CH0 / CH1). **A0 is also the pack-voltage sense** (220k/10k divider) |
+| GPIO0 | Pack-voltage sense, ADC1_CH0, via 220k/10k divider (`battery_sim.h`) |
+| GPIO1 | **Spare** — ADC1_CH1 and deep-sleep wake capable |
 
 - Avoid strapping pins **GPIO2 / GPIO8 / GPIO9** for new peripherals. GPIO8 already
   hosts the onboard LED; it only matters as a strapping pin at reset, and an LED to
@@ -193,9 +193,11 @@ shows `Min: 0 / Day: 0` when the broker is disconnected.
   header (`PIN_NEOPIXEL 2`) suggests — that belongs to the Adafruit QT Py this
   project borrows its board definition from. Driving GPIO8 with an RMT pulse train
   leaves the pin idling high, so the LED just sits on; use `digitalWrite`.
-- **No free pins are left.** GPIO7 and GPIO10 were the last two (the variant header
-  only claims them as the default SPI MOSI/SCK, and no SPI peripheral exists here);
-  GPIO7 is the camera output and GPIO10 the battery TX. A new output has to displace
+- **GPIO1 is the only free pin.** It came back when the Analog page was removed,
+  and it is the most valuable spare: an ADC input *and* a deep-sleep wake pin —
+  keep it for an input (a current sensor's analog output, the 5 V rail, a button).
+  GPIO7 and GPIO10 (the variant header only claims them as SPI MOSI/SCK; no SPI
+  here) are the camera output and the battery TX. A new *output* has to displace
   something — the camera output is the obvious candidate on a bike. Keep
   GPIO0–GPIO5 for inputs: they are the only deep-sleep-capable wake pins.
 - An output pin **floats between reset and its `xxxBegin()`** (~200 ms). If it
@@ -315,7 +317,8 @@ Rules of thumb for changes here:
     to the I2C peripheral, so the writes go nowhere and the screen stays black
     while the rest of the firmware happily keeps running.
   - **BOOT button pull-up**: re-applied after every sleep chunk in `powerSaveIdle()`.
-  - **ADC attenuation**: `analogBegin()` is re-run from `leavePowerSave()`.
+  - **ADC attenuation** on GPIO0: set once in `batterySimBegin()`. Light sleep is
+    off, so nothing re-applies it; anyone turning light sleep back on must.
 - **Sleep in chunks, don't trust GPIO wake-up alone.** `powerSaveIdle()` sleeps
   `PS_SLEEP_CHUNK_MS` (250 ms) at a time and returns to `loop()`, so the button is
   also polled through the normal debounced path. GPIO wake-up ends a chunk
@@ -376,7 +379,7 @@ https://wiki.recessim.com/view/Yamaha_EBike_Battery_Dongle.
   continuously. The original sketch used TX = GPIO7 and VBAT = GPIO3; both were
   already taken here. Diagram: `docs/wiring.svg` (source) and `docs/wiring.png`.
   Edit the SVG, then re-render the PNG with headless Edge:
-  `microsoft-edge --headless=new --window-size=1400,1330 --screenshot=docs/wiring.png file://$PWD/docs/wiring.svg`.
+  `microsoft-edge --headless=new --window-size=1400,1355 --screenshot=docs/wiring.png file://$PWD/docs/wiring.svg`.
   The dashed "OPTIONAL" boxes (ADC clamp + 100 nF on GPIO0, TVS on 5 V, fuse in
   the buck's supply lead) are protection only; the emulator works without them.
 - ⚠️ **Frames go out from their own FreeRTOS task** (priority 5, above `loop()` and
@@ -413,9 +416,27 @@ https://wiki.recessim.com/view/Yamaha_EBike_Battery_Dongle.
     to 38 % (old: 24 %).
 - **Calibrate** with `BATT_VBAT_TRIM` until the battery page agrees with a
   multimeter on the pack.
-- GPIO0 is shared with the Analog page's A0, which shows the *divided* voltage.
-  The ADC is safe to read from both the task and `loop()`; `batterySimBegin()` takes
-  the first reading itself so the core's one-time calibration setup cannot race.
+- GPIO0 is read only by the battery task. `batterySimBegin()` takes the first
+  reading itself, before the task exists, so the core's one-time ADC calibration
+  setup never races anything.
+- **Self-test** (`battery_selftest.h`): UART1's receiver reads our own frames back
+  and judges each one byte-perfect or not — header `FF FF 0E 06`, the ten bytes
+  that never change, checksum — plus the UART's parity/framing/break/overflow
+  errors and the frame rate. A "Self-test" page leads the rotation and a
+  `SELFTEST:` line is logged every 5 s. Pass = ~4.0 frames/s, every error 0.
+  Select it from the build, no edit needed:
+  `PLATFORMIO_BUILD_FLAGS=-DBATT_SELFTEST=2 ~/.platformio/penv/bin/pio run -t upload`
+  - `1` **internal loopback**: the TX pad is routed back into the receiver inside
+    the chip (input-enable + GPIO matrix). No wiring; proves the firmware side.
+    Measured: 82 sent, 82 byte-perfect, 0 errors, 4.00/s.
+  - `2` **external loopback** through PC817 → DATA → 68k/100k → GPIO4. DATA needs
+    its 5 V pull-up: on the bench a 4.7k from the board's 5V pin to DATA (the
+    motor's own pull-up, per avdweb); on the bike the motor provides it. Proves the
+    hardware path. With nothing wired it reports 0 frames / `NO SIGNAL` (checked)
+    — a failure is reported, never a false pass. Needs `BATT_USE_WAKE 0`
+    (compile-time `#error` otherwise).
+  - Reading happens in `loop()` with a 1 kB receive buffer (~13 s of frames), never
+    in the sender task, so the test cannot disturb the timing it measures.
 
 ## ⚠️ Credentials
 

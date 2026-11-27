@@ -29,10 +29,9 @@
 //                   low. A UART idles high, so between frames the opto is off and
 //                   DATA is released.
 //   GPIO0  VBAT  <- pack + via 220k / 10k divider (ADC1_CH0): 42 V -> ~1.83 V.
-//                   Shared with the Analog page's A0, which therefore shows the
-//                   *divided* voltage, not the pack voltage.
 //   GPIO4  WAKE  <- bike DATA via 68k / 100k divider (5 V -> ~3 V). Only read with
-//                   BATT_USE_WAKE 1; otherwise the pin is left unconfigured.
+//                   BATT_USE_WAKE 1 (or as the receiver of BATT_SELFTEST 2);
+//                   otherwise the pin is left unconfigured.
 
 // ---------------- Pins ----------------
 #define BATT_TX_PIN 10
@@ -41,6 +40,33 @@
 
 // 1 = only send while the motor holds DATA high; 0 = send continuously.
 #define BATT_USE_WAKE 0
+
+// Self-test: UART1's receiver reads our own frames back and battery_selftest.h
+// checks every byte (header, constants, checksum), the rate, and the UART's
+// parity/framing errors. Shown on a "Self-test" page and logged every 5 s.
+//   0 = off -- normal use.
+//   1 = internal loopback: the TX pin is fed back into the receiver inside the
+//       chip. No wiring at all; proves the firmware side (frames, checksum, timing).
+//   2 = external loopback: the frames travel TX -> PC817 -> DATA -> 68k/100k
+//       divider -> GPIO4 (RX), so the opto, its resistor and the divider are all
+//       in the path. DATA needs its 5 V pull-up: on the bench a 4.7k from the
+//       board's 5V pin to DATA, standing in for the motor's own 4.7k; on the bike
+//       the motor provides it, so the test also runs with the bike connected.
+// Set it from the command line without editing anything:
+//   PLATFORMIO_BUILD_FLAGS=-DBATT_SELFTEST=2 ~/.platformio/penv/bin/pio run -t upload
+#ifndef BATT_SELFTEST
+#define BATT_SELFTEST 0
+#endif
+
+#if BATT_SELFTEST == 2 && BATT_USE_WAKE
+#error "BATT_SELFTEST 2 uses GPIO4 as the UART receiver; set BATT_USE_WAKE to 0"
+#endif
+#if BATT_SELFTEST == 1
+#include <esp_rom_gpio.h>
+#include <soc/gpio_sig_map.h>
+#include <soc/gpio_periph.h>
+#include <soc/io_mux_reg.h>
+#endif
 
 // ---------------- Calibration ----------------
 static const float BATT_R_TOP = 220.0f;     // kOhm
@@ -304,19 +330,33 @@ static void batterySimTask(void *) {
 
 // ---------------- Public API ----------------
 // Configure the pins and start sending. Call from setup() as early as possible --
-// the bike is waiting for frames -- and after analogBegin().
+// the bike is waiting for frames.
 inline void batterySimBegin() {
 #if BATT_USE_WAKE
   pinMode(BATT_WAKE_PIN, INPUT);
 #endif
   analogSetPinAttenuation(BATT_VBAT_PIN, ADC_11db);  // ~0..2.5 V at the pin
-  // Seed the gauge with one reading. Doing it here, before the task exists, also
-  // means the core's one-time ADC calibration setup runs on this task alone rather
-  // than racing the Analog page for it.
+  // Seed the gauge with one reading -- before the task exists, so the core's
+  // one-time ADC calibration setup never races anything.
   battState.packV = battReadPackV();
 
-  // TX only; idle high = opto LED off = DATA released.
-  battSerial.begin(2400, SERIAL_8E1, -1, BATT_TX_PIN);
+  // TX idles high = opto LED off = DATA released.
+#if BATT_SELFTEST
+  // A self-test reads the frames back: room for ~13 s of them, so a loop() stalled
+  // in a TLS handshake does not overflow the receive buffer.
+  battSerial.setRxBufferSize(1024);
+#endif
+#if BATT_SELFTEST == 2
+  battSerial.begin(2400, SERIAL_8E1, BATT_WAKE_PIN, BATT_TX_PIN);  // RX on GPIO4
+#else
+  battSerial.begin(2400, SERIAL_8E1, -1, BATT_TX_PIN);  // TX only
+#endif
+#if BATT_SELFTEST == 1
+  // Internal loopback: let the TX pad's own level back in (input enable) and route
+  // it to UART1's receiver through the GPIO matrix. The pad keeps driving TX.
+  PIN_INPUT_ENABLE(GPIO_PIN_MUX_REG[BATT_TX_PIN]);
+  esp_rom_gpio_connect_in_signal(BATT_TX_PIN, U1RXD_IN_IDX, false);
+#endif
   xTaskCreate(batterySimTask, "battsim", 4096, nullptr, BATT_TASK_PRIORITY, nullptr);
 }
 

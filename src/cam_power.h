@@ -7,15 +7,15 @@
 // mqtt_report.h); the state is published back in every report as "powercam", so a
 // consumer can confirm the command actually took effect rather than assuming it.
 //
-// THE PIN: GPIO7. The ESP32-C3 has very little left on this board -- GPIO0/1 are the
-// analog inputs (0 is also the battery emulator's pack-voltage sense), 3 is reserved
-// for the second button, 4 is the bike DATA sense, 5/6 are the OLED's I2C, 8 is the
-// onboard LED, 9 is BOOT and 10 is the battery emulator's TX, while 2/8/9 are
-// strapping pins and 18/19 are the native USB. GPIO7 and GPIO10 were the two pins
-// the variant header only claims as the default SPI MOSI/SCK -- and no SPI
-// peripheral exists in this project. Neither is an RTC pin, so this does not spend
-// one of GPIO0-GPIO5, the only pins that can ever wake the chip from deep sleep.
-// With GPIO10 gone, there are no free pins left.
+// THE PIN: GPIO7. The ESP32-C3 has very little left on this board -- GPIO0 is the
+// battery emulator's pack-voltage sense, 3 is reserved for the second button, 4 is
+// the bike DATA sense, 5/6 are the OLED's I2C, 8 is the onboard LED, 9 is BOOT and
+// 10 is the battery emulator's TX, while 2/8/9 are strapping pins and 18/19 are the
+// native USB. GPIO7 and GPIO10 were the two pins the variant header only claims as
+// the default SPI MOSI/SCK -- and no SPI peripheral exists in this project. Neither
+// is an RTC pin, so this does not spend one of GPIO0-GPIO5, the only pins that can
+// ever wake the chip from deep sleep. GPIO1 (ADC, wake-capable) is the one spare
+// left; keep it for an input.
 //
 // ⚠️ WIRING: the pin floats for the ~200 ms between reset and camPowerBegin(). If
 // this switches anything that matters, fit an external pull resistor that holds the

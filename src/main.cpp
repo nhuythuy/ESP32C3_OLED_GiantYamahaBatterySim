@@ -5,7 +5,7 @@
 #include "wifi_manager.h"
 #include "clock_page.h"
 #include "battery_sim.h"
-#include "analog_page.h"
+#include "battery_selftest.h"
 #include "mqtt_page.h"
 #include "mqtt_report.h"
 #include "exchange_page.h"
@@ -23,10 +23,10 @@
 //   BOOT_BTN_PIN (GPIO9) -- the on-board BOOT/"BO0" button.
 //   WAKE_BTN_PIN (GPIO3) -- optional external button: one leg to GPIO3, the other
 //     to GND. GPIO3 is deliberate: on the ESP32-C3 only the RTC pins GPIO0..GPIO5
-//     can wake the chip from *deep* sleep, and of those GPIO3 is the only one this
-//     project leaves free (0/1 = analog inputs, 2 = strapping pin, 4 = bike DATA
-//     sense, 5 = I2C SDA). Nothing needs to be wired for the firmware to work: with the
-//     internal pull-up the pin simply idles high and never reports a press.
+//     can wake the chip from *deep* sleep, and of those GPIO3 is reserved for this
+//     button (0 = pack-voltage sense, 1 = spare, 2 = strapping pin, 4 = bike DATA
+//     sense, 5 = I2C SDA). Nothing needs to be wired for the firmware to work: with
+//     the internal pull-up the pin simply idles high and never reports a press.
 #define BOOT_BTN_PIN 9
 #define WAKE_BTN_PIN 3
 
@@ -57,10 +57,12 @@ static const unsigned long DOUBLE_CLICK_MS = 350;     // max gap for a double cl
 // render function (see battery_sim.h) and append it here -- auto-switching, the
 // BOOT button and the idle timeout then handle the new page automatically.
 static const PageRenderFn PAGES[] = {
+#if BATT_SELFTEST
+  renderSelfTestPage,  // only in a self-test build (BATT_SELFTEST in battery_sim.h)
+#endif
   renderBatteryPage,
   renderClockPage,
   renderWeatherPage,
-  renderAnalogPage,
   renderMqttPage,
   renderExchangePage,
   renderAboutPage,
@@ -144,12 +146,10 @@ static void buttonSyncAfterWake() {
 }
 
 // Leave power-save mode. Everything light sleep may have reset is re-initialized
-// here: displayWake() rebuilds the I2C bus + panel and analogBegin() re-applies
-// the ADC attenuation. Then the radio comes back and the page timers are rebased
-// so the first frame is drawn immediately.
+// here: displayWake() rebuilds the I2C bus + panel. Then the radio comes back and
+// the page timers are rebased so the first frame is drawn immediately.
 static void leavePowerSave() {
   powerSaveNoteActivity();  // also resets the idle window and wakes the panel
-  analogBegin();
   wifiRetryNow();           // somebody is here: look for WiFi soon, even if backing off
   if (netSuspended) {
     wifiResume();
@@ -269,8 +269,8 @@ void setup() {
   Serial.println(F("\n--- Giant/Yamaha battery emulator on 0.42\" OLED ---"));
 
   // The bike starts counting the moment it powers up, so the emulator goes first.
-  analogBegin();
   batterySimBegin();
+  batterySelfTestBegin();  // no-op unless BATT_SELFTEST is set
 
   displayBegin();
   statusLedBegin();
@@ -328,6 +328,7 @@ void loop() {
   statusLedSetSaving(powerSaveIsSaving());
   statusLedUpdate();
   batterySimUpdate();  // status log only -- the frames themselves run in a task
+  batterySelfTestUpdate();  // reads the frames back (self-test builds only)
 
   // 3. Power-save state machine: normal mode times out into power save, and in
   //    power save the board only wakes once a minute to report (see powerSaveLoop).
