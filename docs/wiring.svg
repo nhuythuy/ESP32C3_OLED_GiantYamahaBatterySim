@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1220" viewBox="0 0 1400 1220"
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1330" viewBox="0 0 1400 1330"
      font-family="DejaVu Sans, Arial, Helvetica, sans-serif">
   <title>Giant / Yamaha battery emulator: wiring</title>
   <defs>
@@ -30,9 +30,12 @@
     .ts   { font-size: 13px; fill: #444; }
     .tb   { font-size: 16px; font-weight: bold; fill: #111; }
     .pin  { font-size: 15px; font-weight: bold; fill: #22405f; }
+    .opt  { fill: #fafafa; stroke: #8a8a8a; stroke-width: 2; stroke-dasharray: 7 5; }
+    .optt { font-size: 11px; font-weight: bold; fill: #777; letter-spacing: 1px; }
+    .part { fill: none; stroke: #333; stroke-width: 2.5; stroke-linejoin: round; }
   </style>
 
-  <rect x="0" y="0" width="1400" height="1220" fill="#ffffff"/>
+  <rect x="0" y="0" width="1400" height="1330" fill="#ffffff"/>
 
   <!-- ===== Title ===== -->
   <text x="60" y="52" font-size="26" font-weight="bold" fill="#111">Giant / Yamaha battery emulator: wiring</text>
@@ -124,9 +127,36 @@
   <use href="#gnd" x="940" y="700"/>
   <circle class="dot" cx="940" cy="580" r="5.5"/>
 
+  <!-- optional ADC protection at the pin: 100 nF + BAT54S clamp to 3V3 / GND -->
+  <rect class="opt" x="358" y="470" width="257" height="232" rx="8"/>
+  <text x="368" y="487" class="optt">OPTIONAL</text>
+  <!-- 100 nF -->
+  <path class="w vbat" d="M395,580 V622 M395,632 V665"/>
+  <path class="part" d="M379,622 H411 M379,632 H411"/>
+  <use href="#gnd" x="395" y="665"/>
+  <text x="405" y="655" class="ts">100 nF</text>
+  <!-- upper Schottky: GPIO0 (anode) -> 3V3 (cathode) -->
+  <path class="w vbat" d="M490,580 V545"/>
+  <path class="w v33" d="M490,525 V505 M478,505 H502"/>
+  <text x="490" y="498" text-anchor="middle" font-size="13" font-weight="bold" fill="#e65100">3V3</text>
+  <path class="part" d="M478,545 H502 L490,525 Z" style="fill:#333"/>
+  <path class="part" d="M482,529 H478 V525 H502 V521 H498"/>
+  <!-- lower Schottky: GND (anode) -> GPIO0 (cathode) -->
+  <path class="w vbat" d="M490,580 V615"/>
+  <path class="w neg" d="M490,635 V665"/>
+  <use href="#gnd" x="490" y="665"/>
+  <path class="part" d="M478,635 H502 L490,615 Z" style="fill:#333"/>
+  <path class="part" d="M482,619 H478 V615 H502 V611 H498"/>
+  <text x="510" y="540" class="t">BAT54S</text>
+  <text x="510" y="557" font-size="12" fill="#444">dual Schottky</text>
+  <text x="510" y="630" font-size="12" fill="#444">clamps GPIO0</text>
+  <text x="510" y="645" font-size="12" fill="#444">to 0…3.3 V</text>
+
   <path class="w vbat" d="M940,580 H330"/>
-  <text x="600" y="570" text-anchor="middle" class="t">VBAT sense (ADC1_CH0): 42 V → 1.83 V</text>
-  <text x="600" y="602" text-anchor="middle" class="ts">shared with the Analog page's A0</text>
+  <circle class="dot" cx="395" cy="580" r="5.5"/>
+  <circle class="dot" cx="490" cy="580" r="5.5"/>
+  <text x="772" y="570" text-anchor="middle" class="t">VBAT sense (ADC1_CH0): 42 V → 1.83 V</text>
+  <text x="772" y="602" text-anchor="middle" class="ts">shared with the Analog page's A0</text>
 
   <!-- ===== Buck converter ===== -->
   <rect x="500" y="770" width="260" height="120" rx="6" fill="#fff8e1" stroke="#444" stroke-width="2.5"/>
@@ -139,13 +169,33 @@
   <text x="752" y="805" text-anchor="end" font-size="12" font-weight="bold" fill="#444">IN+</text>
   <text x="752" y="865" text-anchor="end" font-size="12" font-weight="bold" fill="#444">IN−</text>
 
+  <!-- optional TVS across the board's 5 V input -->
+  <rect class="opt" x="358" y="742" width="132" height="134" rx="8"/>
+  <text x="366" y="758" class="optt">OPTIONAL</text>
+  <text x="424" y="780" text-anchor="middle" font-size="12" fill="#444">TVS, SMBJ5.0A</text>
+
   <path class="w v5" d="M330,800 H500"/>
-  <path class="w neg" d="M330,860 H500 M420,860 V885"/>
-  <use href="#gnd" x="420" y="885"/>
-  <circle class="dot" cx="420" cy="860" r="5.5"/>
+  <path class="w neg" d="M330,860 H500 M385,860 V885"/>
+  <use href="#gnd" x="385" y="885"/>
+  <circle class="dot" cx="385" cy="860" r="5.5"/>
+  <!-- TVS: cathode to 5V, anode to GND -->
+  <path class="w v5" d="M450,800 V818"/>
+  <path class="w neg" d="M450,840 V860"/>
+  <path class="part" d="M438,840 H462 L450,818 Z" style="fill:#333"/>
+  <path class="part" d="M434,822 L438,818 H462 L466,814"/>
+  <circle class="dot" cx="450" cy="800" r="5.5"/>
+  <circle class="dot" cx="450" cy="860" r="5.5"/>
+
   <path class="w neg" d="M760,860 H800 V880"/>
   <use href="#gnd" x="800" y="880"/>
-  <path class="w pos" d="M760,800 H1090"/>
+
+  <!-- optional fuse in the buck's supply lead -->
+  <rect class="opt" x="968" y="752" width="104" height="76" rx="8"/>
+  <text x="976" y="768" class="optt">OPTIONAL</text>
+  <text x="1020" y="786" text-anchor="middle" font-size="12" fill="#444">fuse ~0.5 A</text>
+  <path class="w pos" d="M760,800 H990 M1050,800 H1090"/>
+  <rect x="990" y="791" width="60" height="18" rx="2" fill="#fff" stroke="#333" stroke-width="2.5"/>
+  <line x1="990" y1="800" x2="1050" y2="800" stroke="#333" stroke-width="2"/>
   <circle class="dot" cx="1090" cy="800" r="6.5"/>
 
   <!-- ===== Bike connector ===== -->
@@ -179,9 +229,14 @@
   <line x1="60" y1="1030" x2="1340" y2="1030" stroke="#ccc" stroke-width="1.5"/>
   <use href="#gnd" x="78" y="1050"/>
   <text x="105" y="1063" class="t">All grounds are one net: pack −, bike B−, buck GND, ESP32 GND and the opto emitter.</text>
-  <text x="60" y="1093" class="t">• The pack's BMS is the real low-voltage cut-off: the emulator never reports below 10 %, so the motor will not stop on its own.</text>
-  <text x="60" y="1118" class="t">• Keep GPIO0 / GPIO4 below 2.5 V. Calibrate the pack voltage with BATT_VBAT_TRIM against a multimeter.</text>
-  <text x="60" y="1143" class="t">• Don't power the 5V pin from the buck and from USB at the same time, unless the board has a diode on VBUS.</text>
-  <text x="60" y="1175" class="ts">Wires: red = pack + · black = ground · blue = bike DATA · orange = 3V3 · green = TX · teal = VBAT sense ·</text>
-  <text x="60" y="1195" class="ts">purple dashed = WAKE sense (optional) · magenta = 5 V</text>
+  <rect class="opt" x="62" y="1077" width="40" height="20" rx="5"/>
+  <text x="115" y="1093" class="t">Optional protection: the emulator works without it.</text>
+  <text x="60" y="1123" class="t">• The pack's BMS is the real low-voltage cut-off: the emulator never reports below 10 %, so the motor will not stop on its own.</text>
+  <text x="60" y="1148" class="t">• Keep GPIO0 / GPIO4 below 2.5 V. Calibrate the pack voltage with BATT_VBAT_TRIM against a multimeter.</text>
+  <text x="60" y="1173" class="t">• Mount the dividers at the ESP32 end, the 10k to the board's GND pin: a broken lead then reads 0 V instead of feeding the pin.</text>
+  <text x="60" y="1198" class="t">• GPIO0: 100 nF steadies the ADC; the Schottky pair clamps the pin if the 10k comes off. Not a zener: its leakage skews the reading.</text>
+  <text x="60" y="1223" class="t">• 5 V: if the buck fails short, the TVS conducts and blows the fuse before 42 V reaches the board (same on reverse polarity).</text>
+  <text x="60" y="1248" class="t">• Don't power the 5V pin from the buck and from USB at the same time, unless the board has a diode on VBUS.</text>
+  <text x="60" y="1283" class="ts">Wires: red = pack + · black = ground · blue = bike DATA · orange = 3V3 · green = TX · teal = VBAT sense ·</text>
+  <text x="60" y="1303" class="ts">purple dashed = WAKE sense (optional) · magenta = 5 V</text>
 </svg>

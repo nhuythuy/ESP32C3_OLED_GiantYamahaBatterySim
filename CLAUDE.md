@@ -353,7 +353,9 @@ https://wiki.recessim.com/view/Yamaha_EBike_Battery_Dongle.
   continuously. The original sketch used TX = GPIO7 and VBAT = GPIO3; both were
   already taken here. Diagram: `docs/wiring.svg` (source) and `docs/wiring.png`.
   Edit the SVG, then re-render the PNG with headless Edge:
-  `microsoft-edge --headless=new --window-size=1400,1220 --screenshot=docs/wiring.png file://$PWD/docs/wiring.svg`.
+  `microsoft-edge --headless=new --window-size=1400,1330 --screenshot=docs/wiring.png file://$PWD/docs/wiring.svg`.
+  The dashed "OPTIONAL" boxes (ADC clamp + 100 nF on GPIO0, TVS on 5 V, fuse in
+  the buck's supply lead) are protection only; the emulator works without them.
 - ⚠️ **Frames go out from their own FreeRTOS task** (priority 5, above `loop()` and
   the fetch tasks at 1), never from `loop()`, which a TLS reconnect can stall for
   seconds. `vTaskDelayUntil()` keeps the 250 ms grid drift-free. The task must never
