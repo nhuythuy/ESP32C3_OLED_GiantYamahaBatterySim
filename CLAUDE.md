@@ -351,7 +351,9 @@ https://wiki.recessim.com/view/Yamaha_EBike_Battery_Dongle.
   10k → GPIO0 (42 V gives ~1.83 V). Bike DATA → 68k / 100k → GPIO4, read only with
   `BATT_USE_WAKE 1` (send only while the motor holds DATA high); the default 0 sends
   continuously. The original sketch used TX = GPIO7 and VBAT = GPIO3; both were
-  already taken here.
+  already taken here. Diagram: `docs/wiring.svg` (source) and `docs/wiring.png`.
+  Edit the SVG, then re-render the PNG with headless Edge:
+  `microsoft-edge --headless=new --window-size=1400,1220 --screenshot=docs/wiring.png file://$PWD/docs/wiring.svg`.
 - ⚠️ **Frames go out from their own FreeRTOS task** (priority 5, above `loop()` and
   the fetch tasks at 1), never from `loop()`, which a TLS reconnect can stall for
   seconds. `vTaskDelayUntil()` keeps the 250 ms grid drift-free. The task must never
