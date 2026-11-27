@@ -42,7 +42,7 @@ its data and its rendering**. Current modules:
 |------|----------------|
 | `main.cpp` | **Only** setup + global orchestration (WiFi, button, page-switch state machine). No drawing, no sensor I/O, no time formatting. |
 | `display.h` | The `u8g2` panel object, I2C pins, `drawCentered()`, `displayBegin()`, `displayRenderPage()`, the `PageRenderFn` type. |
-| `wifi_manager.h` | Non-blocking multi-AP WiFi manager (`WIFI_APS[]` list, `wifiBegin()`, `wifiUpdate()`). |
+| `wifi_manager.h` | Non-blocking WiFi manager: scans for the `WIFI_APS[]` networks, connects to the strongest one seen, and keeps the radio **off** with a growing back-off (1 → 15 min) when none is in range (`wifiBegin()`, `wifiUpdate()`, `wifiBackingOff()`, `wifiRetryNow()`). |
 | `battery_sim.h` | Giant/Yamaha battery emulator: frame sender task, pack-voltage sense + the battery page (§14). |
 | `clock_page.h` | NTP setup + clock page. |
 | `analog_page.h` | Analog inputs + their page. |
@@ -319,6 +319,16 @@ Rules of thumb for changes here:
 - The **radio is switched off** between reports rather than left associated (an
   association would not survive a minute of sleep); MQTT is torn down first so
   the next cycle reconnects cleanly instead of writing to a dead socket.
+- **No known network → no radio.** Out of range of every `WIFI_APS[]` entry (the
+  bike, parked), the WiFi manager backs off with the radio off, and a report cycle
+  that finds `wifiBackingOff()` is skipped without powering the radio at all. A
+  button press ends the back-off early (`wifiRetryNow()`, at most one scan per
+  15 s). Reconnects try the last good AP directly before scanning, so at home a
+  report costs no more radio time than before. Measured before this existed: the
+  old manager tried six APs in turn, 8 s each, forever, with the radio on the
+  whole time.
+- ⚠️ A **hidden** SSID never appears in a scan, so it is never tried. Keep the
+  `WIFI_APS[]` networks visible.
 - `power_save.h` owns only the mode + sleep mechanics; **`main.cpp` drives the
   network side** of a cycle (`powerSaveLoop()`), keeping the module free of
   WiFi/MQTT dependencies.

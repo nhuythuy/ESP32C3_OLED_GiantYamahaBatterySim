@@ -150,6 +150,7 @@ static void buttonSyncAfterWake() {
 static void leavePowerSave() {
   powerSaveNoteActivity();  // also resets the idle window and wakes the panel
   analogBegin();
+  wifiRetryNow();           // somebody is here: look for WiFi soon, even if backing off
   if (netSuspended) {
     wifiResume();
     netSuspended = false;
@@ -196,6 +197,14 @@ static void handleControlMessage() {
 //      the battery emulator's frames must keep going out (see battery_sim.h).
 static void powerSaveLoop() {
   if (powerSaveWorkPending()) {
+    // The last scan found no known network (parked away from home): skip the report
+    // without powering the radio at all until the WiFi back-off says to look again.
+    if (wifiBackingOff()) {
+      Serial.printf("PS: no report this cycle (no known WiFi, next scan in %lu s)\n",
+                    wifiBackoffRemainingS());
+      powerSaveWorkDone();
+      return;
+    }
     if (netSuspended) {
       wifiResume();
       netSuspended = false;
@@ -213,7 +222,9 @@ static void powerSaveLoop() {
     if (published) {
       psReportDoneMs = millis();
       powerSaveWorkDone();
-    } else if (powerSaveWindowExpired()) {
+    } else if (wifiBackingOff() || powerSaveWindowExpired()) {
+      // wifiBackingOff(): this cycle's scan found nothing known, so stop now rather
+      // than holding the cycle open for the rest of PS_WINDOW_MS.
       Serial.println(F("PS: no report this cycle (offline)"));
       powerSaveWorkDone();  // don't stay awake on a broken link
     }
@@ -298,6 +309,7 @@ void loop() {
       leavePowerSave();
     } else {
       powerSaveNoteActivity();  // user is here: keep normal mode alive
+      wifiRetryNow();           // ...and may want the clock / MQTT: end a WiFi back-off
       if (clickPending && (now - firstClickMs) <= DOUBLE_CLICK_MS) {
         clickPending = false;   // second press in time -> double click
         displayToggleFlip();
@@ -325,7 +337,7 @@ void loop() {
     return;
   }
 
-  wifiUpdate();        // cycles through WiFi APs until one connects
+  wifiUpdate();        // scan, connect to a known AP, or back off with the radio off
   clockUpdate();       // kicks off NTP once WiFi is up
   mqttReportUpdate();  // publishes temp/humidity JSON every 10 s
   handleControlMessage();  // acts on anything that arrived on the control topic
