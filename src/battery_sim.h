@@ -13,7 +13,7 @@
 //
 // PROTOCOL: 2400 baud 8E1, one 19-byte frame every 250 ms on the single DATA wire.
 // The motor only checks the checksum and the battery %, and shuts down after ~4 s
-// without a valid frame.
+// without a valid frame (~2 s at power-on).
 //
 // ⚠️ TIMING IS THE WHOLE JOB. Frames go out from their own FreeRTOS task, never from
 // loop(): loop() can stall for seconds at a time (an MQTT/TLS reconnect is a
@@ -46,16 +46,54 @@
 static const float BATT_R_TOP = 220.0f;     // kOhm
 static const float BATT_R_BOT = 10.0f;      // kOhm
 static const float BATT_VBAT_TRIM = 1.000f; // adjust so the display matches a multimeter
-static const float BATT_V_EMPTY = 33.0f;    // 10s pack -> 0 %
-static const float BATT_V_FULL = 41.5f;     // 10s pack -> 100 %
-
-static const uint8_t BATT_SOC_FLOOR = 10;   // never report below this (prevents cut-out on hills)
-static const uint8_t BATT_SOC_RELEASE = 30; // floor latch releases above this (after charging)
 
 static const uint32_t BATT_PERIOD_MS = 250;  // protocol requirement, do not change
 static const uint8_t BATT_AVG_SAMPLES = 20;  // 20 x 250 ms = 5 s average
 static const UBaseType_t BATT_TASK_PRIORITY = 5;  // above loop() and the fetch tasks
 static const unsigned long BATT_LOG_MS = 5000;    // serial status line, one per average
+
+// ---------------- State of charge ----------------
+// The % is worked out the way a voltage-based pack gauge does it, with the two
+// things that make that trustworthy: a RESTING-voltage table instead of a straight
+// line, and protection against SAG -- the motor reads this %, and a reading that
+// dips on every climb is what cut the motor out on hills for the original sketch.
+// (A real Yamaha battery counts current, so its % never dips under load; this is
+// the closest a voltage-only gauge gets without a current sensor.)
+//
+//  1. Rest estimate: the HIGHEST 5 s average over the last BATT_PEAK_SLOTS x 30 s
+//     (5 min). Coasting and stops sit close to the resting voltage, so sag on any
+//     climb shorter than that is ignored completely.
+//  2. Falling: the reported % follows the rest estimate down, but by at most 1 %
+//     per BATT_FALL_STEP_MS -- faster than a pack really empties (~2 %/min at
+//     full power), slow enough to ride out a long climb.
+//  3. Rising: only once the rest estimate has stayed BATT_RISE_MARGIN % higher for
+//     BATT_RISE_AFTER_MS -- after a rest (the voltage recovers when the load goes)
+//     or while charging. Gauges wait 30-60 min before trusting a resting voltage;
+//     while charging the % therefore climbs in steps every 30 min.
+//  4. Full: BATT_FULL_MV per cell or more for BATT_FULL_HOLD_MS -> 100 % at once,
+//     like a gauge resetting at the end of charge. Only a full pack at rest or on
+//     the charger gets that high, so riding never triggers it, and a ride started
+//     straight off the charger does not begin at a stale 30-min step.
+//  5. Floor: never report below BATT_SOC_FLOOR, so the motor cannot cut out on a
+//     low reading. The pack's own BMS is the real low-voltage cut-off.
+//
+// Resting voltage per cell -> %, NMC Li-ion (4.20 V full). Points from published
+// rested-OCV tables (see CLAUDE.md §14); sources differ by up to ~0.1 V in the
+// middle, so tune it to your cells if the % disagrees with your experience.
+struct BattOcvPoint { uint16_t mv; uint8_t pct; };
+static const BattOcvPoint BATT_OCV[] = {
+  {3000, 0}, {3610, 20}, {3740, 50}, {4000, 80}, {4200, 100},
+};
+static const uint8_t BATT_CELLS = 10;
+
+static const uint8_t BATT_PEAK_SLOTS = 10;           // x BATT_PEAK_SLOT_MS = 5 min window
+static const uint32_t BATT_PEAK_SLOT_MS = 30000;
+static const uint32_t BATT_FALL_STEP_MS = 20000;     // falls at most 1 % per 20 s (3 %/min)
+static const uint8_t BATT_RISE_MARGIN = 3;           // rises only if this many % higher...
+static const uint32_t BATT_RISE_AFTER_MS = 30UL * 60000UL;  // ...for this long
+static const uint16_t BATT_FULL_MV = 4150;           // per cell: at or above this...
+static const uint32_t BATT_FULL_HOLD_MS = 120000;    // ...for 2 min = full, 100 %
+static const uint8_t BATT_SOC_FLOOR = 10;            // never report below this
 
 // UART1, TX only. Its 128-byte hardware FIFO holds a whole frame, so a write
 // returns at once and the ~87 ms on the wire happen in hardware.
@@ -79,14 +117,15 @@ static uint8_t battFrame[19] = {
 // Snapshot of the emulator for the page and the log. Written by the task, read by
 // loop(), so it is only ever copied whole under battMux.
 struct BatteryReading {
-  float packV;          // 5 s average, volts
+  float packV;          // 5 s average, volts -- what the pack measures right now
+  float restV;          // rest estimate the % is based on (5 min peak of packV)
   uint8_t soc;          // the % actually reported to the motor (after the floor)
-  bool lowLatched;      // floor latch engaged: pack is low, reporting SOC_FLOOR
+  bool atFloor;         // pack is low: reporting BATT_SOC_FLOOR
   bool sending;         // frames are going out (always, unless BATT_USE_WAKE)
   uint32_t framesSent;
 };
 
-static BatteryReading battState = {0.0f, 100, false, false, 0};
+static BatteryReading battState = {0.0f, 0.0f, 100, false, false, 0};
 static portMUX_TYPE battMux = portMUX_INITIALIZER_UNLOCKED;
 
 // ---------------- Helpers ----------------
@@ -103,18 +142,108 @@ static float battReadPackV() {
   return (mv / 8.0f) / 1000.0f * ((BATT_R_TOP + BATT_R_BOT) / BATT_R_BOT) * BATT_VBAT_TRIM;
 }
 
-static uint8_t battSocFromV(float v) {
-  float p = (v - BATT_V_EMPTY) / (BATT_V_FULL - BATT_V_EMPTY) * 100.0f;
-  return (uint8_t)constrain((int)(p + 0.5f), 0, 100);
+// Pack voltage -> % through the resting-voltage table, linear between points.
+static uint8_t battSocFromV(float packV) {
+  const size_t n = sizeof(BATT_OCV) / sizeof(BATT_OCV[0]);
+  float mv = packV * 1000.0f / BATT_CELLS;
+  if (mv <= BATT_OCV[0].mv) return BATT_OCV[0].pct;
+  if (mv >= BATT_OCV[n - 1].mv) return BATT_OCV[n - 1].pct;
+  size_t i = 1;
+  while (mv > BATT_OCV[i].mv) i++;
+  const BattOcvPoint &a = BATT_OCV[i - 1];
+  const BattOcvPoint &b = BATT_OCV[i];
+  float pct = a.pct + (mv - a.mv) * (b.pct - a.pct) / (float)(b.mv - a.mv);
+  return (uint8_t)(pct + 0.5f);
 }
 
-// Work out the reported % (with the low-floor latch) and rebuild the frame.
-static void battUpdateFrame(float packV, uint8_t &soc, bool &lowLatched) {
-  uint8_t s = battSocFromV(packV);
-  if (s <= BATT_SOC_FLOOR) lowLatched = true;
-  if (lowLatched && s >= BATT_SOC_RELEASE) lowLatched = false;
-  soc = lowLatched ? BATT_SOC_FLOOR : max(s, BATT_SOC_FLOOR);
+// The sag-resistant gauge (see "State of charge" above). Pure logic on (voltage,
+// time), no hardware, so it can be exercised off the board.
+struct BattGauge {
+  float slotMax[BATT_PEAK_SLOTS];  // highest 5 s average of each finished 30 s slot
+  uint8_t slotPos;                 // next slot to overwrite (the oldest)
+  float curMax;                    // highest 5 s average of the slot in progress
+  uint32_t slotStartMs;
+  uint8_t shown;                   // the gauge's %, before the floor
+  uint32_t fallFromMs;             // when the last 1 % fall step happened
+  bool rising;                     // rest estimate is BATT_RISE_MARGIN above shown...
+  uint32_t riseSinceMs;            // ...since this moment
+  bool full;                       // 5 s average at/above BATT_FULL_MV per cell...
+  uint32_t fullSinceMs;            // ...since this moment
+};
 
+static void battGaugeInit(BattGauge &g, float packV, uint32_t nowMs) {
+  for (uint8_t i = 0; i < BATT_PEAK_SLOTS; i++) g.slotMax[i] = packV;
+  g.slotPos = 0;
+  g.curMax = packV;
+  g.slotStartMs = nowMs;
+  g.shown = battSocFromV(packV);  // at power-up the pack is at rest: trust it at once
+  g.fallFromMs = nowMs;
+  g.rising = false;
+  g.riseSinceMs = nowMs;
+  g.full = false;
+  g.fullSinceMs = nowMs;
+}
+
+static float battGaugeRestV(const BattGauge &g) {
+  float v = g.curMax;
+  for (uint8_t i = 0; i < BATT_PEAK_SLOTS; i++) {
+    if (g.slotMax[i] > v) v = g.slotMax[i];
+  }
+  return v;
+}
+
+// Feed one 5 s average; returns the gauge's % (before the floor).
+static uint8_t battGaugeUpdate(BattGauge &g, float packV, uint32_t nowMs) {
+  if ((nowMs - g.slotStartMs) >= BATT_PEAK_SLOT_MS) {
+    g.slotMax[g.slotPos] = g.curMax;
+    g.slotPos = (g.slotPos + 1) % BATT_PEAK_SLOTS;
+    g.curMax = packV;
+    g.slotStartMs = nowMs;
+  } else if (packV > g.curMax) {
+    g.curMax = packV;
+  }
+
+  // End of charge: the actual (not peak) voltage held at the full level.
+  if (packV * 1000.0f / BATT_CELLS >= BATT_FULL_MV) {
+    if (!g.full) {
+      g.full = true;
+      g.fullSinceMs = nowMs;
+    } else if ((nowMs - g.fullSinceMs) >= BATT_FULL_HOLD_MS) {
+      g.shown = 100;
+      g.rising = false;
+      g.fallFromMs = nowMs;
+      return g.shown;
+    }
+  } else {
+    g.full = false;
+  }
+
+  uint8_t raw = battSocFromV(battGaugeRestV(g));
+  if (raw < g.shown) {
+    g.rising = false;
+    if ((nowMs - g.fallFromMs) >= BATT_FALL_STEP_MS) {
+      g.shown--;
+      g.fallFromMs = nowMs;
+    }
+  } else {
+    g.fallFromMs = nowMs;  // a fall counts its first 20 s from when it starts
+    if (raw >= g.shown + BATT_RISE_MARGIN) {
+      if (!g.rising) {
+        g.rising = true;
+        g.riseSinceMs = nowMs;
+      } else if ((nowMs - g.riseSinceMs) >= BATT_RISE_AFTER_MS) {
+        g.shown = raw;     // rested (or charging) long enough: believe it
+        g.rising = false;
+      }
+    } else {
+      g.rising = false;
+    }
+  }
+  return g.shown;
+}
+
+// Rebuild the frame for this voltage and reported %.
+static void battUpdateFrame(float packV, uint8_t soc) {
   uint16_t vRaw = (uint16_t)(packV / 0.05f + 0.5f);
   uint8_t leds = (soc + 24) / 25;
 
@@ -129,8 +258,9 @@ static void battUpdateFrame(float packV, uint8_t &soc, bool &lowLatched) {
 // how long the ADC reads take.
 static void batterySimTask(void *) {
   float packV = battState.packV;  // seeded by batterySimBegin() before we start
-  uint8_t soc = 100;
-  bool lowLatched = false;
+  BattGauge gauge;
+  battGaugeInit(gauge, packV, millis());
+  uint8_t shown = gauge.shown;
   uint32_t framesSent = 0;
   uint32_t adcSum = 0;
   uint8_t adcN = 0;
@@ -144,7 +274,9 @@ static void batterySimTask(void *) {
       packV = adcSum / (float)adcN / 1000.0f;
       adcSum = 0;
       adcN = 0;
+      shown = battGaugeUpdate(gauge, packV, millis());
     }
+    uint8_t soc = (shown < BATT_SOC_FLOOR) ? BATT_SOC_FLOOR : shown;
 
 #if BATT_USE_WAKE
     bool sending = digitalRead(BATT_WAKE_PIN) == HIGH;
@@ -153,15 +285,17 @@ static void batterySimTask(void *) {
 #endif
 
     if (sending) {
-      battUpdateFrame(packV, soc, lowLatched);
+      battUpdateFrame(packV, soc);
       battSerial.write(battFrame, sizeof(battFrame));
       framesSent++;
     }
 
+    float restV = battGaugeRestV(gauge);
     portENTER_CRITICAL(&battMux);
     battState.packV = packV;
+    battState.restV = restV;
     battState.soc = soc;
-    battState.lowLatched = lowLatched;
+    battState.atFloor = shown <= BATT_SOC_FLOOR;
     battState.sending = sending;
     battState.framesSent = framesSent;
     portEXIT_CRITICAL(&battMux);
@@ -176,7 +310,7 @@ inline void batterySimBegin() {
   pinMode(BATT_WAKE_PIN, INPUT);
 #endif
   analogSetPinAttenuation(BATT_VBAT_PIN, ADC_11db);  // ~0..2.5 V at the pin
-  // Seed the average with one reading. Doing it here, before the task exists, also
+  // Seed the gauge with one reading. Doing it here, before the task exists, also
   // means the core's one-time ADC calibration setup runs on this task alone rather
   // than racing the Analog page for it.
   battState.packV = battReadPackV();
@@ -203,13 +337,13 @@ inline void batterySimUpdate() {
   lastLogMs = now;
 
   BatteryReading r = batterySimRead();
-  Serial.printf("BATT: V=%.2f soc=%u%% low=%d sending=%d frames=%lu\n",
-                r.packV, (unsigned)r.soc, r.lowLatched, r.sending,
+  Serial.printf("BATT: V=%.2f rest=%.2f soc=%u%% floor=%d sending=%d frames=%lu\n",
+                r.packV, r.restV, (unsigned)r.soc, r.atFloor, r.sending,
                 (unsigned long)r.framesSent);
 }
 
 // Page: pack voltage, reported %, and a battery bar. No title -- the voltage is
-// the point of the page. "LOW" blinks while the floor latch holds (blinking is
+// the point of the page. "LOW" blinks while the % sits on the floor (blinking is
 // this panel's alarm cue), and the dot at the right flips with every frame sent.
 inline void renderBatteryPage() {
   BatteryReading r = batterySimRead();
@@ -220,7 +354,7 @@ inline void renderBatteryPage() {
   u8g2.drawStr(0, 12, buf);
 
   u8g2.setFont(u8g2_font_6x10_tr);
-  bool showLow = r.lowLatched && (millis() / 500) % 2 == 0;
+  bool showLow = r.atFloor && (millis() / 500) % 2 == 0;
   snprintf(buf, sizeof(buf), "%u%%%s", (unsigned)r.soc, showLow ? " LOW" : "");
   u8g2.drawStr(0, 24, buf);
 

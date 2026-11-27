@@ -160,7 +160,7 @@ than shortening `PS_SLEEP_CHUNK_MS` for everyone.
 ### 7. Blinking = the monochrome "alarm" cue
 
 Error / not-connected states blink at ~1 Hz via `(millis() / 500) % 2`.
-Examples: the battery page blinks `LOW` while the low-% floor latch holds; the
+Examples: the battery page blinks `LOW` while the % sits on its 10 % floor; the
 MQTT page blinks its header and
 shows `Min: 0 / Day: 0` when the broker is disconnected.
 
@@ -386,12 +386,31 @@ https://wiki.recessim.com/view/Yamaha_EBike_Battery_Dongle.
   the host); `batterySimUpdate()` prints the `BATT:` status line from `loop()`
   every 5 s instead.
 - ⚠️ **No light sleep** — see §12.
-- **Reported %** comes from the pack voltage, averaged over 20 samples (5 s) and
-  mapped linearly from `BATT_V_EMPTY` (33.0 V → 0 %) to `BATT_V_FULL` (41.5 V →
-  100 %). It never goes below `BATT_SOC_FLOOR` (10 %), so voltage sag on a hill
-  cannot make the motor cut out; once it touches the floor it latches there until
-  the pack is back above `BATT_SOC_RELEASE` (30 %), i.e. charged. The real
-  low-voltage protection is therefore the pack's own BMS.
+- **Reported %** — a voltage-based gauge built to ignore sag, because the motor
+  reads this % and a reading that dips on every climb is what cut the motor out
+  on hills (gamerpaddy's reason for the floor). A real Yamaha battery counts
+  current, so its % never dips; without a current sensor this is the nearest
+  equivalent (`BattGauge` in `battery_sim.h`):
+  - **Resting-voltage table** per cell, not a straight line: 3.00 V = 0 %,
+    3.61 V = 20 %, 3.74 V = 50 %, 4.00 V = 80 %, 4.20 V = 100 % (`BATT_OCV[]`),
+    from published rested-OCV tables. Sources disagree by up to ~0.1 V in the
+    middle — tune it to your cells rather than trusting it to the last %.
+  - **Rest estimate** = the highest 5 s average over the last 5 min. Coasting and
+    stops sit near the resting voltage, so sag on any climb shorter than that is
+    ignored outright.
+  - **Falls** at most 1 % per 20 s (3 %/min; a pack really empties at ≤ ~2 %/min).
+  - **Rises** only after the rest estimate has stayed ≥ 3 % higher for 30 min
+    (rest after a ride, or charging — gauges wait 30–60 min before trusting a
+    resting voltage), and jumps to **100 %** after 2 min at ≥ 4.15 V/cell (end of
+    charge).
+  - **Floor** `BATT_SOC_FLOOR` (10 %): never reported lower. No latch any more —
+    the % no longer bounces, so there is nothing to hold. The pack's own BMS is
+    the real low-voltage cut-off.
+  - Simulated off-board (extract the "Calibration" … "The sender" block of
+    `battery_sim.h` into a host C++ file with a few stubs): over a 60 min ride
+    with 1.5 V sag it stays within +3…+8 % of the true level, where the old
+    linear 5 s mapping read 15–27 % low; a 10 min continuous climb at 51 % dips
+    to 38 % (old: 24 %).
 - **Calibrate** with `BATT_VBAT_TRIM` until the battery page agrees with a
   multimeter on the pack.
 - GPIO0 is shared with the Analog page's A0, which shows the *divided* voltage.

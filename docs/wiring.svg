@@ -222,7 +222,7 @@
   <text x="1090" y="925" text-anchor="middle" font-size="20" font-weight="bold" fill="#c62828">+</text>
   <text x="1150" y="925" text-anchor="middle" font-size="20" font-weight="bold" fill="#111">−</text>
   <text x="1180" y="950" text-anchor="middle" class="tb">Regular 36 V pack</text>
-  <text x="1180" y="970" text-anchor="middle" class="ts">10s Li-ion, 33 V empty … 41.5 V full</text>
+  <text x="1180" y="970" text-anchor="middle" class="ts">10s Li-ion, 30 V empty … 42 V full</text>
   <text x="1180" y="988" text-anchor="middle" class="ts">must have its own BMS</text>
 
   <!-- ===== Notes ===== -->
