@@ -119,9 +119,10 @@ The toolchain is `-std=gnu++11` (no C++17 `inline` variables), so:
   `AUTO_SWITCH_MS`; the manual hold times out after `MANUAL_TIMEOUT_MS`.
 - A blocking network fetch (e.g. the exchange-rate HTTPS GET) runs in a
   background FreeRTOS task, never in `loop()`; the page renders cached values.
-- `loop()` is still not real-time: the MQTT/TLS reconnect is a blocking handshake
-  of seconds. Anything with a hard deadline therefore does not live in `loop()` at
-  all — the battery frames run in their own higher-priority task (§14).
+- `loop()` is still not real-time: the MQTT/TLS connect blocks it, ~1.5 s on a
+  good link and at most the `MQTT_*_TIMEOUT_S` on a bad one (§11). Anything with a
+  hard deadline therefore does not live in `loop()` at all — the battery frames run
+  in their own higher-priority task (§14).
 
 ### 6b. The onboard LED says which mode we are in
 
@@ -285,6 +286,24 @@ external divider; never exceed ~3.3 V on a pin.
   the connection open 0.5 s after a report so the retained message has time to
   arrive: measured, it lands ~80 ms *after* the publish, so dropping the radio
   immediately would miss it every time.
+- **The broker connect must not freeze the display.** It runs in `loop()`, so its
+  waits are bounded far below the library defaults (`mqtt_report.h`): TCP 4 s (was
+  30 s; lwIP's first SYN retransmit is at 3 s), TLS handshake 6 s (was 120 s;
+  measured ~1.4 s), CONNACK 5 s (was 15 s).
+  ⚠️ The name lookup has **no** timeout setting: `WiFi.hostByName()` blocks up to
+  15 s, after queueing up to 16 s behind any other task's lookup (the weather / FX
+  fetches) — on a WiFi without internet that alone froze the display. So the broker
+  name is never looked up that way: `mqttDnsStart()` asks lwIP in the background
+  (`tcpip_callback` — this lwIP has no core locking, so its raw API only runs in
+  lwIP's own thread), and the connect goes to the answer via `setServer(IPAddress)`.
+  `MqttTlsClient` still sends `MQTT_HOST` as the TLS server name (SNI), which
+  HiveMQ Cloud requires; without it the IP string would be sent and refused.
+  Without internet the lookup fails and `loop()` does not block at all; a reachable
+  name with a dead broker costs at most one timeout per attempt (every 10 s).
+- `mqttConnectPending()` says a lookup is running or its answer is unused: the next
+  `mqttPublishReading()` returns at once or connects, so callers make it on their
+  next pass instead of after their retry interval (otherwise every connect would
+  wait out 10 s in normal mode, and 2 s of radio per power-save report).
 - Why there is no true wake-on-MQTT: see the warning block in `power_save.h`. It was
   implemented and tested, and it does not work on this chip.
 
@@ -396,9 +415,8 @@ https://wiki.recessim.com/view/Yamaha_EBike_Battery_Dongle.
   every 5 s instead.
 - **No network needed.** The frames depend on nothing but the task's own timer —
   no WiFi, internet or broker — so riding out of range changes nothing. Checked:
-  - Without internet a WiFi that *is* joined makes `loop()` hang in DNS / the TLS
-    connect (`WiFiClientSecure`: 30 s connect timeout) — irrelevant, the frames are
-    not in `loop()`.
+  - Whatever the broker connect does to `loop()` (bounded to a few seconds now,
+    §11) is irrelevant to the frames: they are not in `loop()`.
   - The task watchdog panics after 5 s, but **no task is subscribed to it**: the
     core leaves the loop WDT off and the sdkconfig does not watch the idle task.
     ⚠️ Don't call `enableLoopWDT()` — it would turn a hung handshake into a reboot,

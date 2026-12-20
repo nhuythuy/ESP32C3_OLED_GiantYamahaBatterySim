@@ -215,8 +215,13 @@ static void powerSaveLoop() {
     static unsigned long lastTryMs = 0;
     unsigned long now = millis();
     bool published = false;
-    if (WiFi.status() == WL_CONNECTED && (now - lastTryMs) >= 2000) {
-      lastTryMs = now;                        // the TLS connect blocks ~1-2 s
+    // A connect blocks ~1.5 s (at most the MQTT_*_TIMEOUT_S in mqtt_report.h), so a
+    // failed one is retried every 2 s. While the broker's name is being looked up the
+    // call returns at once, so it is made on every pass: no radio time is wasted
+    // waiting out the 2 s after the answer is in.
+    if (WiFi.status() == WL_CONNECTED &&
+        (mqttConnectPending() || (now - lastTryMs) >= 2000)) {
+      lastTryMs = now;
       published = mqttPublishReading();
     }
     if (published) {
