@@ -28,8 +28,10 @@
 //   GPIO10 TX    -> PC817 LED cathode; anode -> 220R -> 3V3. TX low = DATA pulled
 //                   low. A UART idles high, so between frames the opto is off and
 //                   DATA is released.
-//   GPIO0  VBAT  <- pack + via 220k / 10k divider (ADC1_CH0): 42 V -> ~1.83 V.
-//   GPIO4  WAKE  <- bike DATA via 68k / 100k divider (5 V -> ~3 V). Only read with
+//   GPIO0  VBAT  <- pack + via 330k / 10k divider (ADC1_CH0): 42 V -> ~1.24 V.
+//                   BATT_R_TOP / BATT_R_BOT below must match the fitted resistors.
+//   GPIO4  WAKE  <- bike DATA via a 68k / 100k or 22k / 39k divider (5 V -> 3.0 / 3.2 V),
+//                   one pair or the other, never mixed. Only read with
 //                   BATT_USE_WAKE 1 (or as the receiver of BATT_SELFTEST 2);
 //                   otherwise the pin is left unconfigured.
 
@@ -47,7 +49,7 @@
 //   0 = off -- normal use.
 //   1 = internal loopback: the TX pin is fed back into the receiver inside the
 //       chip. No wiring at all; proves the firmware side (frames, checksum, timing).
-//   2 = external loopback: the frames travel TX -> PC817 -> DATA -> 68k/100k
+//   2 = external loopback: the frames travel TX -> PC817 -> DATA -> WAKE
 //       divider -> GPIO4 (RX), so the opto, its resistor and the divider are all
 //       in the path. DATA needs its 5 V pull-up: on the bench a 4.7k from the
 //       board's 5V pin to DATA, standing in for the motor's own 4.7k; on the bike
@@ -69,7 +71,7 @@
 #endif
 
 // ---------------- Calibration ----------------
-static const float BATT_R_TOP = 220.0f;     // kOhm
+static const float BATT_R_TOP = 330.0f;     // kOhm -- was 220k; must match the fitted part
 static const float BATT_R_BOT = 10.0f;      // kOhm
 static const float BATT_VBAT_TRIM = 1.000f; // adjust so the display matches a multimeter
 
@@ -149,9 +151,15 @@ struct BatteryReading {
   bool atFloor;         // pack is low: reporting BATT_SOC_FLOOR
   bool sending;         // frames are going out (always, unless BATT_USE_WAKE)
   uint32_t framesSent;
+  // Longest time between two consecutive frames, measured in the sender task.
+  // Nominal 250 ms; the motor cuts out at ~4000. A pause on purpose (BATT_USE_WAKE,
+  // motor off) is not counted. This is how to prove that nothing -- WiFi, a TLS
+  // handshake that hangs without internet, a flash write -- holds the frames up.
+  uint32_t gapMaxMs;    // since boot
+  uint32_t gapRecentMs; // since the last BATT: log line (reset by batterySimUpdate)
 };
 
-static BatteryReading battState = {0.0f, 0.0f, 100, false, false, 0};
+static BatteryReading battState = {0.0f, 0.0f, 100, false, false, 0, 0, 0};
 static portMUX_TYPE battMux = portMUX_INITIALIZER_UNLOCKED;
 
 // ---------------- Helpers ----------------
@@ -290,6 +298,9 @@ static void batterySimTask(void *) {
   uint32_t framesSent = 0;
   uint32_t adcSum = 0;
   uint8_t adcN = 0;
+  bool sentLast = false;   // the previous period sent a frame too
+  uint32_t lastSentMs = 0;
+  uint32_t gapMaxMs = 0;
 
   TickType_t lastWake = xTaskGetTickCount();
   for (;;) {
@@ -310,11 +321,17 @@ static void batterySimTask(void *) {
     bool sending = true;
 #endif
 
+    uint32_t gapMs = 0;
     if (sending) {
       battUpdateFrame(packV, soc);
       battSerial.write(battFrame, sizeof(battFrame));
       framesSent++;
+      uint32_t nowMs = millis();
+      if (sentLast) gapMs = nowMs - lastSentMs;
+      lastSentMs = nowMs;
+      if (gapMs > gapMaxMs) gapMaxMs = gapMs;
     }
+    sentLast = sending;
 
     float restV = battGaugeRestV(gauge);
     portENTER_CRITICAL(&battMux);
@@ -324,6 +341,8 @@ static void batterySimTask(void *) {
     battState.atFloor = shown <= BATT_SOC_FLOOR;
     battState.sending = sending;
     battState.framesSent = framesSent;
+    battState.gapMaxMs = gapMaxMs;
+    if (gapMs > battState.gapRecentMs) battState.gapRecentMs = gapMs;
     portEXIT_CRITICAL(&battMux);
   }
 }
@@ -376,10 +395,17 @@ inline void batterySimUpdate() {
   if ((now - lastLogMs) < BATT_LOG_MS) return;
   lastLogMs = now;
 
-  BatteryReading r = batterySimRead();
-  Serial.printf("BATT: V=%.2f rest=%.2f soc=%u%% floor=%d sending=%d frames=%lu\n",
+  BatteryReading r;
+  portENTER_CRITICAL(&battMux);
+  r = battState;
+  battState.gapRecentMs = 0;  // start the next log period's maximum afresh
+  portEXIT_CRITICAL(&battMux);
+  // gap=<longest in the last period>/<longest since boot>, ms. 250 is perfect; a
+  // stalled loop() must not move it, because the frames do not run in loop().
+  Serial.printf("BATT: V=%.2f rest=%.2f soc=%u%% floor=%d sending=%d frames=%lu gap=%lu/%lums\n",
                 r.packV, r.restV, (unsigned)r.soc, r.atFloor, r.sending,
-                (unsigned long)r.framesSent);
+                (unsigned long)r.framesSent, (unsigned long)r.gapRecentMs,
+                (unsigned long)r.gapMaxMs);
 }
 
 // Page: pack voltage, reported %, and a battery bar. No title -- the voltage is

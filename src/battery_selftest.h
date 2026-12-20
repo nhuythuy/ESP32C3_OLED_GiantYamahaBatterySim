@@ -7,7 +7,7 @@
 // Self-test of the battery emulator's output: UART1's receiver reads our own
 // frames back and every one is checked. Enabled with BATT_SELFTEST in
 // battery_sim.h (1 = internal loopback, no wiring; 2 = through the PC817, DATA and
-// the 68k/100k divider into GPIO4). Off in normal builds, where the functions
+// the WAKE divider into GPIO4). Off in normal builds, where the functions
 // below compile to nothing.
 //
 // A frame counts as OK only if it is byte-perfect: header FF FF 0E 06, the ten

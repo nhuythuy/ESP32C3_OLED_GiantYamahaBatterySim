@@ -181,9 +181,9 @@ shows `Min: 0 / Day: 0` when the broker is disconnected.
 | GPIO9 | BOOT button |
 | GPIO3 | Second button (optional, external: pin → button → GND; `USE_WAKE_BTN`) |
 | GPIO10 | Battery emulator TX → PC817 opto → bike DATA (`battery_sim.h`) |
-| GPIO4 | Bike DATA sense via 68k/100k divider — only read with `BATT_USE_WAKE 1`, or as the UART receiver of `BATT_SELFTEST 2` |
+| GPIO4 | Bike DATA sense via a 68k/100k or 22k/39k divider — only read with `BATT_USE_WAKE 1`, or as the UART receiver of `BATT_SELFTEST 2` |
 | GPIO7 | Camera power output (`cam_power.h`), **active high** by default |
-| GPIO0 | Pack-voltage sense, ADC1_CH0, via 220k/10k divider (`battery_sim.h`) |
+| GPIO0 | Pack-voltage sense, ADC1_CH0, via 330k/10k divider (`battery_sim.h`) |
 | GPIO1 | **Spare** — ADC1_CH1 and deep-sleep wake capable |
 
 - Avoid strapping pins **GPIO2 / GPIO8 / GPIO9** for new peripherals. GPIO8 already
@@ -373,13 +373,19 @@ https://wiki.recessim.com/view/Yamaha_EBike_Battery_Dongle.
   ~4 s without a valid frame**. Everything else in the frame is constant or ignored;
   byte 10 is the capacity the bike is told (42 = 400 Wh, 53 = 500 Wh, 84 = 800 Wh).
 - **Wiring:** GPIO10 → PC817 LED cathode, anode → 220R → 3V3, so TX low pulls DATA
-  low and the idle-high UART leaves DATA released between frames. Pack + → 220k /
-  10k → GPIO0 (42 V gives ~1.83 V). Bike DATA → 68k / 100k → GPIO4, read only with
-  `BATT_USE_WAKE 1` (send only while the motor holds DATA high); the default 0 sends
-  continuously. The original sketch used TX = GPIO7 and VBAT = GPIO3; both were
-  already taken here. Diagram: `docs/wiring.svg` (source) and `docs/wiring.png`.
-  Edit the SVG, then re-render the PNG with headless Edge:
-  `microsoft-edge --headless=new --window-size=1400,1355 --screenshot=docs/wiring.png file://$PWD/docs/wiring.svg`.
+  low and the idle-high UART leaves DATA released between frames. Pack + → 330k /
+  10k → GPIO0 (42 V gives ~1.24 V; it was 220k, and `BATT_R_TOP` must always match
+  the fitted part). Bike DATA → R1 / R2 → GPIO4, read only with `BATT_USE_WAKE 1`
+  (send only while the motor holds DATA high); the default 0 sends continuously.
+  R1 / R2 is **68k / 100k or 22k / 39k** (5 V → 3.0 / 3.2 V; ~2.9 / 3.0 V once the
+  motor's 4.7k pull-up loads it), and **never one of each**: 22k over 100k puts
+  4.1 V on GPIO4, 68k over 39k never reads high. 10k / 39k does not work either way
+  round (4.0 V, or 1.0 V) — the window is ≥ 2.5 V to read high, ≤ 3.3 V to be safe.
+  The original sketch used TX = GPIO7 and VBAT = GPIO3; both were already taken
+  here. Diagram: `docs/wiring.svg` — the only copy; no PNG is kept in the repo, so
+  there is nothing to re-render after an edit. To check an edit visually, render it
+  outside the repo with headless Edge:
+  `microsoft-edge --headless=new --window-size=1400,1380 --screenshot=/tmp/wiring.png file://$PWD/docs/wiring.svg`.
   The dashed "OPTIONAL" boxes (ADC clamp + 100 nF on GPIO0, TVS on 5 V, fuse in
   the buck's supply lead) are protection only; the emulator works without them.
 - ⚠️ **Frames go out from their own FreeRTOS task** (priority 5, above `loop()` and
@@ -388,6 +394,21 @@ https://wiki.recessim.com/view/Yamaha_EBike_Battery_Dongle.
   wait on anything but its timer — so it does not log (a USB-CDC write can wait on
   the host); `batterySimUpdate()` prints the `BATT:` status line from `loop()`
   every 5 s instead.
+- **No network needed.** The frames depend on nothing but the task's own timer —
+  no WiFi, internet or broker — so riding out of range changes nothing. Checked:
+  - Without internet a WiFi that *is* joined makes `loop()` hang in DNS / the TLS
+    connect (`WiFiClientSecure`: 30 s connect timeout) — irrelevant, the frames are
+    not in `loop()`.
+  - The task watchdog panics after 5 s, but **no task is subscribed to it**: the
+    core leaves the loop WDT off and the sdkconfig does not watch the idle task.
+    ⚠️ Don't call `enableLoopWDT()` — it would turn a hung handshake into a reboot,
+    i.e. a gap in the frames.
+  - Light sleep is off (§12), and the WiFi back-off keeps the radio off with nothing
+    in range.
+  - **Measured, not assumed:** `gap=<last 5 s>/<since boot>ms` on the `BATT:` line is
+    the longest time between two frames, taken in the sender task. 250 is perfect;
+    the motor cuts out at ~4000. A pause on purpose (`BATT_USE_WAKE`) is not
+    counted. To prove a change harmless, watch it with the router's internet off.
 - ⚠️ **No light sleep** — see §12.
 - **Reported %** — a voltage-based gauge built to ignore sag, because the motor
   reads this % and a reading that dips on every climb is what cut the motor out
@@ -429,7 +450,7 @@ https://wiki.recessim.com/view/Yamaha_EBike_Battery_Dongle.
   - `1` **internal loopback**: the TX pad is routed back into the receiver inside
     the chip (input-enable + GPIO matrix). No wiring; proves the firmware side.
     Measured: 82 sent, 82 byte-perfect, 0 errors, 4.00/s.
-  - `2` **external loopback** through PC817 → DATA → 68k/100k → GPIO4. DATA needs
+  - `2` **external loopback** through PC817 → DATA → WAKE divider → GPIO4. DATA needs
     its 5 V pull-up: on the bench a 4.7k from the board's 5V pin to DATA (the
     motor's own pull-up, per avdweb); on the bike the motor provides it. Proves the
     hardware path. With nothing wired it reports 0 frames / `NO SIGNAL` (checked)
