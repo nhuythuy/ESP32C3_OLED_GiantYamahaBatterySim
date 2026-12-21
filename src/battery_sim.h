@@ -28,7 +28,7 @@
 //   GPIO10 TX    -> PC817 LED cathode; anode -> 220R -> 3V3. TX low = DATA pulled
 //                   low. A UART idles high, so between frames the opto is off and
 //                   DATA is released.
-//   GPIO0  VBAT  <- pack + via 330k / 10k divider (ADC1_CH0): 42 V -> ~1.24 V.
+//   GPIO0  VBAT  <- pack + via 220k / 10k divider (ADC1_CH0): 42 V -> ~1.83 V.
 //                   BATT_R_TOP / BATT_R_BOT below must match the fitted resistors.
 //   GPIO4  WAKE  <- bike DATA via a 68k / 100k or 22k / 39k divider (5 V -> 3.0 / 3.2 V),
 //                   one pair or the other, never mixed. Only read with
@@ -71,7 +71,7 @@
 #endif
 
 // ---------------- Calibration ----------------
-static const float BATT_R_TOP = 330.0f;     // kOhm -- was 220k; must match the fitted part
+static const float BATT_R_TOP = 220.0f;     // kOhm -- was 330k for a while; must match the fitted part
 static const float BATT_R_BOT = 10.0f;      // kOhm
 static const float BATT_VBAT_TRIM = 1.000f; // adjust so the display matches a multimeter
 

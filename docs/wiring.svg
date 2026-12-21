@@ -134,7 +134,7 @@
   <!-- ===== Pack-voltage divider -> GPIO0 ===== -->
   <path class="w vbat" d="M1090,580 H1060 M980,580 H940 M940,580 V610 M940,670 V700"/>
   <rect class="res" x="980" y="568" width="80" height="24"/>
-  <text x="1020" y="558" text-anchor="middle" class="t">330k</text>
+  <text x="1020" y="558" text-anchor="middle" class="t">220k</text>
   <rect class="res" x="928" y="610" width="24" height="60"/>
   <text x="962" y="645" class="t">10k</text>
   <use href="#gnd" x="940" y="700"/>
@@ -168,7 +168,7 @@
   <path class="w vbat" d="M940,580 H330"/>
   <circle class="dot" cx="395" cy="580" r="5.5"/>
   <circle class="dot" cx="490" cy="580" r="5.5"/>
-  <text x="772" y="570" text-anchor="middle" class="t">VBAT sense (ADC1_CH0): 42 V → 1.24 V</text>
+  <text x="772" y="570" text-anchor="middle" class="t">VBAT sense (ADC1_CH0): 42 V → 1.83 V</text>
 
   <!-- ===== Buck converter ===== -->
   <rect x="500" y="770" width="260" height="120" rx="6" fill="#fff8e1" stroke="#444" stroke-width="2.5"/>

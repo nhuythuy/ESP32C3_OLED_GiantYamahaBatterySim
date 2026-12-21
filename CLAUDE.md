@@ -184,7 +184,7 @@ shows `Min: 0 / Day: 0` when the broker is disconnected.
 | GPIO10 | Battery emulator TX → PC817 opto → bike DATA (`battery_sim.h`) |
 | GPIO4 | Bike DATA sense via a 68k/100k or 22k/39k divider — only read with `BATT_USE_WAKE 1`, or as the UART receiver of `BATT_SELFTEST 2` |
 | GPIO7 | Camera power output (`cam_power.h`), **active high** by default |
-| GPIO0 | Pack-voltage sense, ADC1_CH0, via 330k/10k divider (`battery_sim.h`) |
+| GPIO0 | Pack-voltage sense, ADC1_CH0, via 220k/10k divider (`battery_sim.h`) |
 | GPIO1 | **Spare** — ADC1_CH1 and deep-sleep wake capable |
 
 - Avoid strapping pins **GPIO2 / GPIO8 / GPIO9** for new peripherals. GPIO8 already
@@ -392,9 +392,9 @@ https://wiki.recessim.com/view/Yamaha_EBike_Battery_Dongle.
   ~4 s without a valid frame**. Everything else in the frame is constant or ignored;
   byte 10 is the capacity the bike is told (42 = 400 Wh, 53 = 500 Wh, 84 = 800 Wh).
 - **Wiring:** GPIO10 → PC817 LED cathode, anode → 220R → 3V3, so TX low pulls DATA
-  low and the idle-high UART leaves DATA released between frames. Pack + → 330k /
-  10k → GPIO0 (42 V gives ~1.24 V; it was 220k, and `BATT_R_TOP` must always match
-  the fitted part). Bike DATA → R1 / R2 → GPIO4, read only with `BATT_USE_WAKE 1`
+  low and the idle-high UART leaves DATA released between frames. Pack + → 220k /
+  10k → GPIO0 (42 V gives ~1.83 V; it was 330k for a while, and `BATT_R_TOP`
+  must always match the fitted part). Bike DATA → R1 / R2 → GPIO4, read only with `BATT_USE_WAKE 1`
   (send only while the motor holds DATA high); the default 0 sends continuously.
   R1 / R2 is **68k / 100k or 22k / 39k** (5 V → 3.0 / 3.2 V; ~2.9 / 3.0 V once the
   motor's 4.7k pull-up loads it), and **never one of each**: 22k over 100k puts
