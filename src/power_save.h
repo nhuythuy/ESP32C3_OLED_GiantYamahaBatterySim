@@ -90,13 +90,19 @@ static bool psCycleDone = true;             // this cycle's report is handled
 static bool psSleepLogged = false;          // logged this sleep window already
 static uint8_t psWakePins[PS_MAX_WAKE_PINS];  // button pins that wake us
 static size_t psWakePinCount = 0;
+static bool psReports = true;               // each cycle owes a report (has a network)
 
 inline bool powerSaveIsSaving() { return psSaving; }
 
 // Remember which pins wake the board and start the first ACTIVE window. Call
 // once from setup(), after pinMode() on the buttons. Any of the pins going low
 // ends a sleep, so several buttons can serve as the wake source.
-inline void powerSaveBegin(const uint8_t *wakePins, size_t count) {
+//
+// reports = false for a build with no network (SIMPLE mode, run_mode.h): save mode
+// then only keeps the panel dark -- the cycles still roll, so idling is paced the
+// same, but none of them asks main for a report or logs one.
+inline void powerSaveBegin(const uint8_t *wakePins, size_t count, bool reports = true) {
+  psReports = reports;
   psWakePinCount = (count > PS_MAX_WAKE_PINS) ? PS_MAX_WAKE_PINS : count;
   for (size_t i = 0; i < psWakePinCount; i++) psWakePins[i] = wakePins[i];
   psLastActivityMs = millis();
@@ -130,6 +136,10 @@ static void powerSaveEnter() {
   psCycleDone = true;
   psSleepLogged = false;
   displaySleep();
+  if (!psReports) {
+    Serial.println(F("PS: power save on (display off)"));
+    return;
+  }
   Serial.print(F("PS: power save on (display off, 1 report every "));
   Serial.print(PS_CYCLE_MS / 1000);
   Serial.println(F(" s)"));
@@ -156,9 +166,11 @@ inline void powerSaveUpdate() {
   }
   if (psCycleDone && (now - psCycleStartMs) >= PS_CYCLE_MS) {
     psCycleStartMs = now;
-    psCycleDone = false;  // time for this cycle's reading + publish
     psSleepLogged = false;
-    Serial.println(F("PS: wake for a report"));
+    if (psReports) {
+      psCycleDone = false;  // time for this cycle's reading + publish
+      Serial.println(F("PS: wake for a report"));
+    }
   }
 }
 

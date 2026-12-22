@@ -13,6 +13,7 @@
 #include "about_page.h"
 #include "cam_power.h"
 #include "power_save.h"
+#include "run_mode.h"
 #include "status_led.h"
 
 // Buttons. Both are active low: pressed pulls the line to GND, so we enable the
@@ -53,10 +54,12 @@ static const unsigned long RENDER_INTERVAL_MS = 60;   // refresh (smooth marquee
 static const unsigned long DEBOUNCE_MS = 40;          // button debounce window
 static const unsigned long DOUBLE_CLICK_MS = 350;     // max gap for a double click
 
-// The ordered list of pages. To add a sensor page: create a module exposing a
-// render function (see battery_sim.h) and append it here -- auto-switching, the
-// BOOT button and the idle timeout then handle the new page automatically.
-static const PageRenderFn PAGES[] = {
+// The ordered lists of pages, one per run mode (run_mode.h). To add a sensor page:
+// create a module exposing a render function (see battery_sim.h) and append it to
+// the list it belongs in -- auto-switching, the BOOT button and the idle timeout
+// then handle the new page automatically. SIMPLE mode never starts the radio, so a
+// page that shows network data belongs in PAGES_COMPLEX only.
+static const PageRenderFn PAGES_COMPLEX[] = {
 #if BATT_SELFTEST
   renderSelfTestPage,  // only in a self-test build (BATT_SELFTEST in battery_sim.h)
 #endif
@@ -67,7 +70,17 @@ static const PageRenderFn PAGES[] = {
   renderExchangePage,
   renderAboutPage,
 };
-static const size_t PAGE_COUNT = sizeof(PAGES) / sizeof(PAGES[0]);
+static const PageRenderFn PAGES_SIMPLE[] = {
+#if BATT_SELFTEST
+  renderSelfTestPage,
+#endif
+  renderBatteryPage,
+  renderAboutPage,  // says "Simple mode" + the firmware build instead of WiFi
+};
+
+// The list in use: picked in setup() once the mode switch has been read.
+static const PageRenderFn *pages = PAGES_COMPLEX;
+static size_t pageCount = sizeof(PAGES_COMPLEX) / sizeof(PAGES_COMPLEX[0]);
 
 // Page-switching state machine.
 // autoMode == true : pages advance on their own every AUTO_SWITCH_MS.
@@ -95,7 +108,7 @@ static const unsigned long PS_CONTROL_GRACE_MS = 500;
 static unsigned long psReportDoneMs = 0;
 
 static void nextPage() {
-  currentPage = (currentPage + 1) % PAGE_COUNT;
+  currentPage = (currentPage + 1) % pageCount;
 }
 
 // Buttons: debounced falling-edge detector over every pin in BTN_PINS. Returns
@@ -150,10 +163,12 @@ static void buttonSyncAfterWake() {
 // the page timers are rebased so the first frame is drawn immediately.
 static void leavePowerSave() {
   powerSaveNoteActivity();  // also resets the idle window and wakes the panel
-  wifiRetryNow();           // somebody is here: look for WiFi soon, even if backing off
-  if (netSuspended) {
-    wifiResume();
-    netSuspended = false;
+  if (!runModeIsSimple()) {
+    wifiRetryNow();  // somebody is here: look for WiFi soon, even if backing off
+    if (netSuspended) {
+      wifiResume();
+      netSuspended = false;
+    }
   }
   unsigned long now = millis();
   lastButtonMs = now;
@@ -195,6 +210,8 @@ static void handleControlMessage() {
 //   2. Idle: radio and panel off until the next cycle (or until the BOOT button
 //      wakes us, which returns to normal mode). The CPU stays awake throughout --
 //      the battery emulator's frames must keep going out (see battery_sim.h).
+// In SIMPLE mode only the second half exists: powerSaveBegin() was told there are
+// no reports, so no cycle ever owes one, and there is no network to take down.
 static void powerSaveLoop() {
   if (powerSaveWorkPending()) {
     // The last scan found no known network (parked away from home): skip the report
@@ -241,7 +258,7 @@ static void powerSaveLoop() {
   // A command on the control topic gets a moment to arrive first: subscribing
   // delivers a retained one, but it lands a few milliseconds after the publish, so
   // dropping the radio immediately would miss it every time.
-  if (!netSuspended) {
+  if (!netSuspended && !runModeIsSimple()) {
     mqttReportPoll();
     handleControlMessage();
     if (!powerSaveIsSaving()) return;  // a command took us back to normal mode
@@ -277,6 +294,15 @@ void setup() {
   batterySimBegin();
   batterySelfTestBegin();  // no-op unless BATT_SELFTEST is set
 
+  // SIMPLE (GPIO20 open, the default) or COMPLEX (GPIO20 to GND). Read before any
+  // network module starts, because SIMPLE starts none of them.
+  runModeBegin();
+  const bool simple = runModeIsSimple();
+  if (simple) {
+    pages = PAGES_SIMPLE;
+    pageCount = sizeof(PAGES_SIMPLE) / sizeof(PAGES_SIMPLE[0]);
+  }
+
   displayBegin();
   statusLedBegin();
   camPowerBegin();  // parks the camera output off before anything can command it
@@ -284,15 +310,20 @@ void setup() {
     pinMode(BTN_PINS[i], INPUT_PULLUP);  // idles high, so an unwired pin is inert
     btnLastRaw[i] = btnStable[i] = HIGH;
   }
-  mqttReportBegin();
-  exchangeBegin();
-  weatherBegin();
+  // The camera output above is still parked off in SIMPLE mode; it just never gets
+  // a command, since those arrive over MQTT.
+  if (!simple) {
+    mqttReportBegin();
+    exchangeBegin();  // starts its fetch task
+    weatherBegin();   // starts its fetch task
 
-  // Start WiFi (non-blocking, multi-AP) so pages keep switching while it connects.
-  wifiBegin();
+    // Start WiFi (non-blocking, multi-AP) so pages keep switching while it connects.
+    wifiBegin();
+  }
 
   // Normal mode for PS_ACTIVE_MS from here, then power save until a button press.
-  powerSaveBegin(BTN_PINS, BTN_COUNT);
+  // Without a network there is nothing to report from save mode.
+  powerSaveBegin(BTN_PINS, BTN_COUNT, !simple);
 
   unsigned long now = millis();
   lastAutoSwitchMs = now;
@@ -314,7 +345,7 @@ void loop() {
       leavePowerSave();
     } else {
       powerSaveNoteActivity();  // user is here: keep normal mode alive
-      wifiRetryNow();           // ...and may want the clock / MQTT: end a WiFi back-off
+      if (!runModeIsSimple()) wifiRetryNow();  // ...and may want the clock / MQTT
       if (clickPending && (now - firstClickMs) <= DOUBLE_CLICK_MS) {
         clickPending = false;   // second press in time -> double click
         displayToggleFlip();
@@ -338,16 +369,20 @@ void loop() {
   // 3. Power-save state machine: normal mode times out into power save, and in
   //    power save the board only wakes once a minute to report (see powerSaveLoop).
   powerSaveUpdate();
-  wifiSetActive(!powerSaveIsSaving());  // display on -> WiFi retries every 20 s, not minutes
+  if (!runModeIsSimple()) {
+    wifiSetActive(!powerSaveIsSaving());  // display on -> WiFi retries every 20 s, not minutes
+  }
   if (powerSaveIsSaving()) {
     powerSaveLoop();
     return;
   }
 
-  wifiUpdate();        // scan, connect to a known AP, or back off with the radio off
-  clockUpdate();       // kicks off NTP once WiFi is up
-  mqttReportUpdate();  // publishes temp/humidity JSON every 10 s
-  handleControlMessage();  // acts on anything that arrived on the control topic
+  if (!runModeIsSimple()) {  // SIMPLE mode never starts the radio
+    wifiUpdate();        // scan, connect to a known AP, or back off with the radio off
+    clockUpdate();       // kicks off NTP once WiFi is up
+    mqttReportUpdate();  // publishes temp/humidity JSON every 10 s
+    handleControlMessage();  // acts on anything that arrived on the control topic
+  }
 
   // Resolve a lone press as a single click once the double-click window passes.
   if (clickPending && (now - firstClickMs) > DOUBLE_CLICK_MS) {
@@ -375,7 +410,7 @@ void loop() {
   // 6. Refresh the screen periodically (updates seconds / dot animation).
   if ((now - lastRenderMs) >= RENDER_INTERVAL_MS) {
     lastRenderMs = now;
-    displayRenderPage(PAGES[currentPage]);
+    displayRenderPage(pages[currentPage]);
   }
 
   delay(5);  // small yield; keeps the button poll responsive without busy-spin

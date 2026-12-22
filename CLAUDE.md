@@ -17,6 +17,9 @@ the bike (see §14). Around that it keeps the demo's multi-page display and MQTT
 - **Power save** — after 1 minute without a BOOT press the display goes black and
   the radio only comes up every `PS_CYCLE_MS` to publish one report. The CPU
   never sleeps: the emulator has to keep sending (see §12, §14).
+- **Run mode** — a switch on GPIO20, read at boot. Open (the default) is
+  **simple**: no WiFi at all, only the battery and About pages. To GND is
+  **complex**: everything above (see §15).
 
 ## Build / flash / monitor
 
@@ -49,10 +52,11 @@ its data and its rendering**. Current modules:
 | `mqtt_page.h` | Publish-rate stats + their page. |
 | `exchange_page.h` | NOK/VND + USD/NOK rates, fetched in a background task. |
 | `weather_page.h` | Sunrise/sunset + next rain/snow (or sky), fetched in a background task. |
-| `about_page.h` | Connected WiFi SSID + IP address. |
+| `about_page.h` | Connected WiFi SSID + IP address; in simple mode "Simple mode" + the build stamp. |
 | `power_save.h` | Normal/power-save mode machine: idle timeout, panel off, BOOT-button wake-up. CPU light sleep is built in but switched off (§12). |
 | `status_led.h` | Onboard LED heartbeat: 1 Hz even blink normally, 1 Hz 5 % wink in power save. |
 | `cam_power.h` | Camera power output on GPIO7, switched by the `{"PowerCam":0/1}` MQTT command. |
+| `run_mode.h` | Simple / complex run mode, read once at boot from the switch on GPIO20 (§15). |
 
 ### 2. Header-only, single translation unit
 
@@ -70,10 +74,14 @@ The toolchain is `-std=gnu++11` (no C++17 `inline` variables), so:
 
 - A **page** is a `void (*PageRenderFn)()` that draws into an already-cleared
   `u8g2` buffer (type + frame helpers in `display.h`).
-- The **active pages and their order** are the `PAGES[]` array in `main.cpp`.
+- The **active pages and their order** are the `PAGES_COMPLEX[]` and
+  `PAGES_SIMPLE[]` arrays in `main.cpp`, one per run mode (§15); `setup()` picks
+  one after reading the mode switch.
 - **To add a page:** (1) create a module exposing a `renderXxxPage()` (plus its
-  data), then (2) append it to `PAGES[]`. Auto-switching, the BOOT button, and
-  the idle timeout then handle it automatically — nothing else changes.
+  data), then (2) append it to the list it belongs in. A page that shows network
+  data goes in `PAGES_COMPLEX[]` only: simple mode never starts the radio.
+  Auto-switching, the BOOT button, and the idle timeout then handle it
+  automatically — nothing else changes.
 
 ### 4. Page module shape (mirror the existing ones)
 
@@ -186,6 +194,8 @@ shows `Min: 0 / Day: 0` when the broker is disconnected.
 | GPIO7 | Camera power output (`cam_power.h`), **active high** by default |
 | GPIO0 | Pack-voltage sense, ADC1_CH0, via 220k/10k divider (`battery_sim.h`) |
 | GPIO1 | **Spare** — ADC1_CH1 and deep-sleep wake capable |
+| GPIO20 | Run-mode switch to GND (`run_mode.h`, §15): open = simple, closed = complex. UART0 RX, unused: serial runs over native USB |
+| GPIO21 | Unused (UART0 TX), if the board breaks it out |
 
 - Avoid strapping pins **GPIO2 / GPIO8 / GPIO9** for new peripherals. GPIO8 already
   hosts the onboard LED; it only matters as a strapping pin at reset, and an LED to
@@ -194,9 +204,13 @@ shows `Min: 0 / Day: 0` when the broker is disconnected.
   header (`PIN_NEOPIXEL 2`) suggests — that belongs to the Adafruit QT Py this
   project borrows its board definition from. Driving GPIO8 with an RMT pulse train
   leaves the pin idling high, so the LED just sits on; use `digitalWrite`.
-- **GPIO1 is the only free pin.** It came back when the Analog page was removed,
-  and it is the most valuable spare: an ADC input *and* a deep-sleep wake pin —
-  keep it for an input (a current sensor's analog output, the 5 V rail, a button).
+- **GPIO1 is the only free pin on GPIO0–GPIO10.** It came back when the Analog
+  page was removed, and it is the most valuable spare: an ADC input *and* a
+  deep-sleep wake pin — keep it for an input (a current sensor's analog output,
+  the 5 V rail, a button). GPIO20 / GPIO21 are UART0, free because serial runs
+  over native USB (`ARDUINO_USB_CDC_ON_BOOT`) and the emulator uses UART1. GPIO20
+  is now the run-mode switch. Neither is a strapping pin, and neither has an ADC
+  or deep-sleep wake, so they are the place for plain switches and outputs.
   GPIO7 and GPIO10 (the variant header only claims them as SPI MOSI/SCK; no SPI
   here) are the camera output and the battery TX. A new *output* has to displace
   something — the camera output is the obvious candidate on a bike. Keep
@@ -320,6 +334,9 @@ Two modes, driven by BOOT-button activity:
   cycle. `PS_WINDOW_MS` (20 s) caps the online time when the network is down.
   The active-mode publish rate (`MQTT_PUBLISH_MS`, 10 s) is unchanged — it only
   applies while somebody is actually watching the display.
+- In **simple mode** (§15) there is no network, so `powerSaveBegin(..., false)`
+  turns the reports off: SAVING only blanks the panel. The cycles still roll, so
+  idling is paced the same, but none of them asks `main` for a report.
 
 Rules of thumb for changes here:
 
@@ -476,6 +493,33 @@ https://wiki.recessim.com/view/Yamaha_EBike_Battery_Dongle.
     (compile-time `#error` otherwise).
   - Reading happens in `loop()` with a 1 kB receive buffer (~13 s of frames), never
     in the sender task, so the test cannot disturb the timing it measures.
+
+### 15. Run mode (`run_mode.h`)
+
+A switch (or jumper) from **GPIO20 to GND**, read once at boot:
+
+- **Open → simple** (the default, also what a loose jumper or broken wire gives).
+  The radio is never started: `setup()` skips `mqttReportBegin()`,
+  `exchangeBegin()`, `weatherBegin()` and `wifiBegin()`, and `loop()` skips the
+  WiFi / NTP / MQTT servicing. Pages: battery + About, where About shows
+  `Simple mode` and the build stamp (`MM-DD hh:mm`, from `__DATE__` / `__TIME__`).
+  The emulator runs exactly as in complex mode. The camera output stays parked off,
+  because its command arrives over MQTT.
+- **To GND → complex**: everything, as described in the rest of this file.
+
+Rules for changes here:
+
+- **Every network call in `main.cpp` sits behind `runModeIsSimple()`.** A new
+  network module has to be started and serviced inside those blocks too, or simple
+  mode quietly brings the radio up. Read the switch before any of them starts.
+- **Read at boot only.** Changing mode means flipping the switch and resetting.
+  Starting and stopping the network side at run time would buy little, and a value
+  read once cannot be flipped mid-ride by interference on the ~45k internal pull-up
+  (see the phantom presses on GPIO3, §9).
+- **Glitches fall back to simple.** Complex needs five samples in a row to read
+  LOW. It is the same active-low, internal-pull-up wiring as the buttons, so it
+  needs no external part; on a long wire to the handlebar, add a 10k pull-up to
+  3V3.
 
 ## ⚠️ Credentials
 
